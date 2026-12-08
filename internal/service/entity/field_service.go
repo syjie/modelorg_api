@@ -57,17 +57,8 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 	}
 	in.Field = strings.TrimSpace(in.Field)
 	in.Label = strings.TrimSpace(in.Label)
-	if err := IsValidFieldName(in.Field); err != nil {
+	if err := validateFieldInputBasics(in); err != nil {
 		return nil, err
-	}
-	if !IsValidFieldType(in.Type) {
-		return nil, ErrInvalidFieldType
-	}
-	if in.Label == "" {
-		return nil, ErrLabelRequired
-	}
-	if in.DefaultSource != "" && !validDefaultSource(in.DefaultSource) {
-		return nil, fmt.Errorf("default_source 不合法：%s", in.DefaultSource)
 	}
 	var count int64
 	if err := db.Model(&model.EntityField{}).Where("entity_id = ? AND field = ?", entityID, in.Field).Count(&count).Error; err != nil {
@@ -84,9 +75,6 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 		return nil, ErrFieldCountExceeded
 	}
 	if in.Type == "lookup" || in.Type == "masterDetail" {
-		if in.Relation == nil || in.Relation.TargetEntityID == 0 {
-			return nil, ErrRelationRequired
-		}
 		var count int64
 		if err := db.Model(&model.Entity{}).Where("id = ?", in.Relation.TargetEntityID).Count(&count).Error; err != nil {
 			return nil, err
@@ -180,13 +168,19 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 
 	updates := map[string]any{
 		"label":          in.Label,
-		"validate_json":  in.ValidateJSON,
-		"options_json":   in.OptionsJSON,
-		"props_json":     in.PropsJSON,
 		"default_source": in.DefaultSource,
 		"sort":           in.Sort,
 		"update_uid":     uid,
 		"update_time":    time.Now(),
+	}
+	if err := jsonbAssign(updates, "validate_json", in.ValidateJSON); err != nil {
+		return err
+	}
+	if err := jsonbAssign(updates, "options_json", in.OptionsJSON); err != nil {
+		return err
+	}
+	if err := jsonbAssign(updates, "props_json", in.PropsJSON); err != nil {
+		return err
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&f).Updates(updates).Error; err != nil {
@@ -203,18 +197,25 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 					Update("type", f.Type).Error; err != nil {
 					return err
 				}
+				relUpdates := map[string]any{
+					"target_entity_id":      rel.TargetEntityID,
+					"relation_name":         rel.RelationName,
+					"inverse_relation_name": rel.InverseRelationName,
+					"cascade_delete":        rel.CascadeDelete,
+					"title_field":           rel.TitleField,
+					"update_time":           time.Now(),
+				}
+				for col, v := range map[string]any{
+					"field_filters_json":  rel.FieldFiltersJSON,
+					"display_fields_json": rel.DisplayFieldsJSON,
+					"writeback_json":      rel.WritebackJSON,
+				} {
+					if err := jsonbAssign(relUpdates, col, v); err != nil {
+						return err
+					}
+				}
 				return tx.Model(&model.EntityRelation{}).Where("id = ? AND entity_id = ?", in.Relation.ID, f.EntityID).
-					Updates(map[string]any{
-						"target_entity_id":      rel.TargetEntityID,
-						"relation_name":         rel.RelationName,
-						"inverse_relation_name": rel.InverseRelationName,
-						"cascade_delete":        rel.CascadeDelete,
-						"field_filters_json":    rel.FieldFiltersJSON,
-						"display_fields_json":   rel.DisplayFieldsJSON,
-						"title_field":           rel.TitleField,
-						"writeback_json":        rel.WritebackJSON,
-						"update_time":           time.Now(),
-					}).Error
+					Updates(relUpdates).Error
 			}
 			return tx.Create(rel).Error
 		}
@@ -259,6 +260,38 @@ func validDefaultSource(s string) bool {
 	default:
 		return false
 	}
+}
+
+// validateRelationRequired lookup/masterDetail 字段必须配置关联关系。
+func validateRelationRequired(ftype string, rel *RelationInput) error {
+	if ftype == "lookup" || ftype == "masterDetail" {
+		if rel == nil || rel.TargetEntityID == 0 {
+			return ErrRelationRequired
+		}
+	}
+	return nil
+}
+
+// validateFieldInputBasics 新增字段的纯业务校验。
+// 顺序固定：字段名 → 类型 → 关联关系 → 中文名 → 默认值来源，
+// lookup/masterDetail 缺关联关系先于缺 label 报错，避免错误被掩盖。
+func validateFieldInputBasics(in FieldInput) error {
+	if err := IsValidFieldName(in.Field); err != nil {
+		return err
+	}
+	if !IsValidFieldType(in.Type) {
+		return ErrInvalidFieldType
+	}
+	if err := validateRelationRequired(in.Type, in.Relation); err != nil {
+		return err
+	}
+	if in.Label == "" {
+		return ErrLabelRequired
+	}
+	if in.DefaultSource != "" && !validDefaultSource(in.DefaultSource) {
+		return fmt.Errorf("default_source 不合法：%s", in.DefaultSource)
+	}
+	return nil
 }
 
 func relationModel(entityID, fieldID int64, relType string, in *RelationInput) *model.EntityRelation {

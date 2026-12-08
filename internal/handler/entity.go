@@ -63,7 +63,11 @@ func EntityList(db *gorm.DB) gin.HandlerFunc {
 		u := cur(c)
 		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-		status, _ := strconv.Atoi(c.DefaultQuery("status", "-1"))
+		status, err := parseStatusQuery(c.Query("status"))
+		if err != nil {
+			response.Error(c, 400, "参数错误：status 必须是整数")
+			return
+		}
 		roleIDs, err := entity.UserRoleIDs(db, u.UID)
 		if err != nil {
 			entityErr(c, err)
@@ -76,6 +80,16 @@ func EntityList(db *gorm.DB) gin.HandlerFunc {
 		}
 		response.OK(c, result)
 	}
+}
+
+// parseStatusQuery 解析实体列表 status 查询参数。
+// 缺省（空串）表示不过滤（-1）；非整数返回错误，由调用方回 400——
+// 避免 strconv.Atoi 失败落 0 时静默只返回草稿列表。
+func parseStatusQuery(raw string) (int, error) {
+	if raw == "" {
+		return -1, nil
+	}
+	return strconv.Atoi(raw)
 }
 
 func EntityDetail(db *gorm.DB) gin.HandlerFunc {

@@ -1,11 +1,13 @@
 package entity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
@@ -26,12 +28,14 @@ var (
 	ErrRelationRequired   = errors.New("lookup/masterDetail 字段必须配置关联关系")
 	ErrRelationTarget     = errors.New("关联的目标实体不存在")
 	ErrSelfRelation       = errors.New("不能关联自身实体")
+	ErrNameTooLong        = errors.New("实体名称不能超过 64 个字符")
 )
 
 const (
 	maxFieldCount     = 500
 	warnFieldCount    = 200
 	defaultFieldCount = 11 // 系统标准列数
+	maxEntityNameLen  = 64
 )
 
 // CreateInput 创建实体入参。
@@ -48,11 +52,14 @@ type CreateInput struct {
 // CreateEntity 创建实体（草稿态）。
 func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error) {
 	in.Name = strings.TrimSpace(in.Name)
-	if in.Name == "" {
-		return nil, ErrNameRequired
+	if err := validateEntityName(in.Name); err != nil {
+		return nil, err
 	}
 	in.APIName = strings.TrimSpace(in.APIName)
 	if err := IsValidAPIName(in.APIName); err != nil {
+		return nil, err
+	}
+	if err := validateACLUIDs(in.AclUIDJSON); err != nil {
 		return nil, err
 	}
 	if in.AclMode == "" {
@@ -117,11 +124,14 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 	if err := db.First(&e, entityID).Error; err != nil {
 		return nil, ErrEntityNotFound
 	}
-	if strings.TrimSpace(in.Name) == "" {
-		return nil, ErrNameRequired
+	if err := validateEntityName(strings.TrimSpace(in.Name)); err != nil {
+		return nil, err
 	}
 	if in.AclMode != "" && in.AclMode != model.AclModePrivate && in.AclMode != model.AclModeDept && in.AclMode != model.AclModeAll {
 		return nil, errors.New("acl_mode 不合法：private | dept | all")
+	}
+	if err := validateACLUIDs(in.AclUIDJSON); err != nil {
+		return nil, err
 	}
 	updates := map[string]any{
 		"name":        strings.TrimSpace(in.Name),
@@ -135,7 +145,11 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 		updates["acl_mode"] = in.AclMode
 	}
 	if in.AclUIDJSON != nil {
-		updates["acl_uid_json"] = in.AclUIDJSON
+		text, err := jsonbText(in.AclUIDJSON)
+		if err != nil {
+			return nil, err
+		}
+		updates["acl_uid_json"] = text
 	}
 	updates["remark"] = in.Remark
 	if err := db.Model(&e).Updates(updates).Error; err != nil {
@@ -338,6 +352,51 @@ func enabledFields(fields []model.EntityField) []model.EntityField {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// jsonbText 把任意值序列化为 JSON 文本，供 GORM map 更新写入 jsonb 列。
+// GORM 的 Updates(map) 不应用字段 serializer，直接传 []int64/map 会被驱动
+// 按错误类型编码（曾把 acl_uid_json 写坏成 jsonb 标量），因此写前显式序列化。
+func jsonbText(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// jsonbAssign 把可空 jsonb 字段值写入更新 map（nil 表示不更新该列）。
+func jsonbAssign(updates map[string]any, col string, v any) error {
+	if v == nil {
+		return nil
+	}
+	text, err := jsonbText(v)
+	if err != nil {
+		return err
+	}
+	updates[col] = text
+	return nil
+}
+
+// validateACLUIDs acl_uid_json 写入校验：只能是正整数用户 ID。
+func validateACLUIDs(ids []int64) error {
+	for _, id := range ids {
+		if id <= 0 {
+			return errors.New("acl_uid_json 只能包含正整数用户 ID")
+		}
+	}
+	return nil
+}
+
+// validateEntityName 实体名称业务校验（非空 + 长度，避免裸 PG 22001 错误）。
+func validateEntityName(name string) error {
+	if name == "" {
+		return ErrNameRequired
+	}
+	if utf8.RuneCountInString(name) > maxEntityNameLen {
+		return ErrNameTooLong
+	}
+	return nil
 }
 
 func validatePublishRelations(db *gorm.DB, e *model.Entity, detail *EntityDetail) error {

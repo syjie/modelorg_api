@@ -8,8 +8,8 @@ type Dept struct {
 	ParentID   int64     `gorm:"index;default:0" json:"parent_id"`
 	Sort       int       `gorm:"default:0" json:"sort"`
 	Status     int       `gorm:"default:1" json:"status"`
-	CreateTime time.Time `json:"create_time"`
-	UpdateTime time.Time `json:"update_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (Dept) TableName() string { return "ya_dept" }

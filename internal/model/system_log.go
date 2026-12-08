@@ -12,7 +12,7 @@ type SystemLog struct {
 	OldValue   string    `gorm:"type:text" json:"old_value"`
 	NewValue   string    `gorm:"type:text" json:"new_value"`
 	CreateUID  int64     `gorm:"index" json:"create_uid"`
-	CreateTime time.Time `json:"create_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
 }
 
 func (SystemLog) TableName() string { return "ya_system_log" }
