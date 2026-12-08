@@ -10,8 +10,8 @@ type User struct {
 	DeptID       int64     `gorm:"index;default:0" json:"dept_id"`
 	Status       int       `gorm:"default:1" json:"status"`
 	IsSuper      bool      `gorm:"default:false" json:"is_super"`
-	CreateTime   time.Time `json:"create_time"`
-	UpdateTime   time.Time `json:"update_time"`
+	CreateTime   time.Time `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime   time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (User) TableName() string { return "ya_user" }

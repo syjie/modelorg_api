@@ -7,8 +7,8 @@ type Role struct {
 	Name       string    `gorm:"size:64;not null" json:"name"`
 	Code       string    `gorm:"size:64;not null;uniqueIndex" json:"code"`
 	Status     int       `gorm:"default:1" json:"status"`
-	CreateTime time.Time `json:"create_time"`
-	UpdateTime time.Time `json:"update_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 type UserRole struct {

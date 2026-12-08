@@ -10,8 +10,8 @@ type Menu struct {
 	Icon       string    `gorm:"size:64" json:"icon"`
 	Sort       int       `gorm:"default:0" json:"sort"`
 	Status     int       `gorm:"default:1" json:"status"`
-	CreateTime time.Time `json:"create_time"`
-	UpdateTime time.Time `json:"update_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 type RoleMenu struct {

@@ -31,8 +31,8 @@ type Entity struct {
 	Remark     string         `gorm:"size:255;not null" json:"remark"`
 	CreateUID  int64          `gorm:"not null;default:0" json:"create_uid"`
 	UpdateUID  int64          `gorm:"not null;default:0" json:"update_uid"`
-	CreateTime time.Time      `json:"create_time"`
-	UpdateTime time.Time      `json:"update_time"`
+	CreateTime time.Time      `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime time.Time      `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (Entity) TableName() string { return "ya_entity" }
@@ -54,8 +54,8 @@ type EntityField struct {
 	IsSystem      bool             `gorm:"not null;default:false" json:"is_system"`
 	CreateUID     int64            `gorm:"not null;default:0" json:"create_uid"`
 	UpdateUID     int64            `gorm:"not null;default:0" json:"update_uid"`
-	CreateTime    time.Time        `json:"create_time"`
-	UpdateTime    time.Time        `json:"update_time"`
+	CreateTime    time.Time        `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime    time.Time        `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (EntityField) TableName() string { return "ya_entity_field" }
@@ -79,8 +79,8 @@ type EntityRelation struct {
 	DisplayFieldsJSON   []string       `gorm:"type:jsonb;serializer:json" json:"display_fields_json"`
 	TitleField          string         `gorm:"size:64;not null;default:title" json:"title_field"`
 	WritebackJSON       map[string]any `gorm:"type:jsonb;serializer:json" json:"writeback_json"`
-	CreateTime          time.Time      `json:"create_time"`
-	UpdateTime          time.Time      `json:"update_time"`
+	CreateTime          time.Time      `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime          time.Time      `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (EntityRelation) TableName() string { return "ya_entity_relation" }
@@ -98,8 +98,8 @@ type EntityLayout struct {
 	IsDefault           bool           `gorm:"not null;default:false" json:"is_default"`
 	CreateUID           int64          `gorm:"not null;default:0" json:"create_uid"`
 	UpdateUID           int64          `gorm:"not null;default:0" json:"update_uid"`
-	CreateTime          time.Time      `json:"create_time"`
-	UpdateTime          time.Time      `json:"update_time"`
+	CreateTime          time.Time      `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime          time.Time      `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (EntityLayout) TableName() string { return "ya_entity_layout" }
@@ -113,8 +113,8 @@ type EntityAcl struct {
 	CanCreate  bool      `gorm:"not null;default:false" json:"can_create"`
 	CanEdit    bool      `gorm:"not null;default:false" json:"can_edit"`
 	CanDelete  bool      `gorm:"not null;default:false" json:"can_delete"`
-	CreateTime time.Time `json:"create_time"`
-	UpdateTime time.Time `json:"update_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
+	UpdateTime time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
 
 func (EntityAcl) TableName() string { return "ya_entity_acl" }
@@ -128,7 +128,7 @@ type EntitySerial struct {
 	Month      int       `gorm:"not null;default:0" json:"month"`
 	Day        int       `gorm:"not null;default:0" json:"day"`
 	Seq        int64     `gorm:"not null;default:0" json:"seq"`
-	CreateTime time.Time `json:"create_time"`
+	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
 }
 
 func (EntitySerial) TableName() string { return "ya_entity_serial" }
