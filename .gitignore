@@ -1,0 +1,18 @@
+# binary
+/bin/
+*.exe
+
+# env
+.env
+.env.local
+
+# test artifacts（仓库纪律：test/ 下内容不入库）
+/test/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# logs
+*.log
