@@ -11,12 +11,22 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// dsnQueryExecMode 用 pgx 的 exec 模式执行：每条语句以未命名形式走扩展协议，不在
+// 服务端缓存预编译计划，避免 DDL（如实体发布后加列）使连接池里的缓存 plan 失效，
+// 导致 DDL 后首个数据操作报 SQLSTATE 0A000（cached plan must not change result type）。
+const dsnQueryExecMode = "default_query_exec_mode=exec"
+
+// buildDSN 组装 pgx 关键字/值格式的连接串。
+func buildDSN(host, port, user, password, dbname string) string {
+	return fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable TimeZone=Asia/Shanghai %s",
+		host, port, user, password, dbname, dsnQueryExecMode,
+	)
+}
+
 // New 建立 PG 连接；业务连接使用普通账号（发布 DDL 走独立账号，见 migrate.go）。
 func New(cfg *config.Config) (*gorm.DB, error) {
-	dsn := fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable TimeZone=Asia/Shanghai",
-		cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName,
-	)
+	dsn := buildDSN(cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName)
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Warn),
 		NamingStrategy: schema.NamingStrategy{
