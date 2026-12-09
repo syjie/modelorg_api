@@ -15,13 +15,15 @@ import (
 )
 
 var (
-	ErrNoPermission      = errors.New("无权限操作该实体")
-	ErrRecordNotFound    = errors.New("记录不存在")
-	ErrRecordDeleted     = errors.New("记录已删除")
-	ErrVersionConflict   = errors.New("记录已被他人修改，请刷新后重试")
-	ErrUnknownField      = errors.New("字段不存在或已停用")
-	ErrValidateFailed    = errors.New("校验不通过")
-	ErrMasterDetailChild = errors.New("masterDetail 不产生父表列")
+	ErrNoPermission       = errors.New("无权限操作该实体")
+	ErrRecordNotFound     = errors.New("记录不存在")
+	ErrRecordDeleted      = errors.New("记录已删除")
+	ErrVersionConflict    = errors.New("记录已被他人修改，请刷新后重试")
+	ErrUnknownField       = errors.New("字段不存在或已停用")
+	ErrEntityNotPublished = errors.New("实体未发布，无法操作数据")
+	ErrTitleTooLong       = errors.New("标题不能超过 255 个字符")
+	ErrValidateFailed     = errors.New("校验不通过")
+	ErrMasterDetailChild  = errors.New("masterDetail 不产生父表列")
 )
 
 // RecordPage 记录分页结果。
@@ -75,6 +77,9 @@ func UserRoleIDs(db *gorm.DB, uid int64) ([]int64, error) {
 // CreateRecord 新建实体记录（字段白名单 + 校验 + 默认值 + 流水号）。
 func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, data map[string]any) (int64, error) {
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_create"); err != nil {
+		return 0, err
+	}
+	if err := rejectDraftData(e); err != nil {
 		return 0, err
 	}
 	var recordID int64
@@ -134,7 +139,9 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_edit"); err != nil {
 		return err
 	}
-	fieldByKey := fieldIndex(fields)
+	if err := rejectDraftData(e); err != nil {
+		return err
+	}
 	table := EntityTableName(e.APIName)
 	return db.Transaction(func(tx *gorm.DB) error {
 		var old map[string]any
@@ -156,28 +163,9 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 			}
 		}
 
-		updates := make(map[string]any, len(patch)+2)
-		for key, v := range patch {
-			f, ok := fieldByKey[key]
-			if !ok || f.Status != model.FieldStatusEnabled {
-				return fmt.Errorf("%w：%s", ErrUnknownField, key)
-			}
-			if f.IsSystem {
-				continue
-			}
-			if isEmpty(v) {
-				continue
-			}
-			if err := validateFieldValue(&f, v); err != nil {
-				return fmt.Errorf("%s：%w", f.Label, err)
-			}
-			cols, err := convertForInsert(&f, v)
-			if err != nil {
-				return err
-			}
-			for k, vv := range cols {
-				updates[k] = vv
-			}
+		updates, err := buildRecordUpdates(fields, patch)
+		if err != nil {
+			return err
 		}
 		updates["update_uid"] = uid
 		updates["update_time"] = time.Now()
@@ -215,6 +203,9 @@ func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relatio
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_view"); err != nil {
 		return nil, err
 	}
+	if err := rejectDraftData(e); err != nil {
+		return nil, err
+	}
 	var row map[string]any
 	if err := recordScope(db, e, uid, deptID, isSuper).Table(EntityTableName(e.APIName)).
 		Where("id = ? AND is_deleted = 0", recordID).Scan(&row).Error; err != nil {
@@ -234,6 +225,9 @@ func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relatio
 func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relations []model.EntityRelation,
 	uid, deptID int64, isSuper bool, page, limit int, keyword string, filters map[string]any, sort string) (RecordPage, error) {
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_view"); err != nil {
+		return RecordPage{}, err
+	}
+	if err := rejectDraftData(e); err != nil {
 		return RecordPage{}, err
 	}
 	if page < 1 {
@@ -276,6 +270,9 @@ func DeleteRecord(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool,
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_delete"); err != nil {
 		return err
 	}
+	if err := rejectDraftData(e); err != nil {
+		return err
+	}
 	table := EntityTableName(e.APIName)
 	res := recordScope(db, e, uid, deptID, isSuper).Table(table).
 		Where("id = ? AND is_deleted = 0", recordID).
@@ -310,6 +307,55 @@ func fieldIndex(fields []model.EntityField) map[string]model.EntityField {
 		m[f.Field] = f
 	}
 	return m
+}
+
+// buildRecordUpdates 字段白名单构建更新列；title 为系统列，允许显式更新（空值跳过，超长拒绝）。
+func buildRecordUpdates(fields []model.EntityField, patch map[string]any) (map[string]any, error) {
+	fieldByKey := fieldIndex(fields)
+	updates := make(map[string]any, len(patch)+2)
+	for key, v := range patch {
+		if key == "title" {
+			if isEmpty(v) {
+				continue
+			}
+			s := toStr(v)
+			if len([]rune(s)) > 255 {
+				return nil, ErrTitleTooLong
+			}
+			updates["title"] = s
+			continue
+		}
+		f, ok := fieldByKey[key]
+		if !ok || f.Status != model.FieldStatusEnabled {
+			return nil, fmt.Errorf("%w：%s", ErrUnknownField, key)
+		}
+		if f.IsSystem {
+			continue
+		}
+		if isEmpty(v) {
+			continue
+		}
+		if err := validateFieldValue(&f, v); err != nil {
+			return nil, fmt.Errorf("%s：%w", f.Label, err)
+		}
+		cols, err := convertForInsert(&f, v)
+		if err != nil {
+			return nil, err
+		}
+		for k, vv := range cols {
+			updates[k] = vv
+		}
+	}
+	return updates, nil
+}
+
+// rejectDraftData 草稿实体无物理表，任何数据读写都会落到裸 SQL，统一先做业务校验。
+// 下架实体的物理表保留，数据仍可读写，不在拦截范围。
+func rejectDraftData(e *model.Entity) error {
+	if e.Status == model.EntityStatusDraft {
+		return ErrEntityNotPublished
+	}
+	return nil
 }
 
 func titleOf(data map[string]any, fields []model.EntityField, insert map[string]any, e *model.Entity) string {
