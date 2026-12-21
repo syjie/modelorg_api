@@ -2,6 +2,7 @@ package entity
 
 import (
 	"testing"
+	"time"
 
 	"modelorg-api/internal/model"
 )
@@ -10,7 +11,7 @@ func field(t, field string, props map[string]any) *model.EntityField {
 	return &model.EntityField{Field: field, Type: t, PropsJSON: props}
 }
 
-func TestColumnSpecsAll19Types(t *testing.T) {
+func TestColumnSpecsAllFieldTypes(t *testing.T) {
 	cases := []struct {
 		ftype  string
 		props  map[string]any
@@ -24,10 +25,12 @@ func TestColumnSpecsAll19Types(t *testing.T) {
 		{"date", nil, []string{`"ff" date`}},
 		{"datetime", nil, []string{`"ff" timestamptz`}},
 		{"time", nil, []string{`"ff" time`}},
+		{"datetimerange", nil, []string{`"ff_start" timestamptz`, `"ff_end" timestamptz`}},
 		{"select", nil, []string{`"ff" varchar(64) NOT NULL DEFAULT ''`}},
 		{"radio", nil, []string{`"ff" varchar(64) NOT NULL DEFAULT ''`}},
 		{"switch", nil, []string{`"ff" boolean NOT NULL DEFAULT false`}},
 		{"checkbox", nil, []string{`"ff" varchar(64)[]`}},
+		{"cascader", nil, []string{`"ff" varchar(64)[]`}},
 		{"member", nil, []string{`"ff" bigint NOT NULL DEFAULT 0`}},
 		{"member", map[string]any{"multiple": true}, []string{`"ff" bigint[]`}},
 		{"department", nil, []string{`"ff" bigint NOT NULL DEFAULT 0`}},
@@ -36,6 +39,8 @@ func TestColumnSpecsAll19Types(t *testing.T) {
 		{"region", map[string]any{"multiple": true}, []string{`"ff" varchar(64)[]`}},
 		{"location", nil, []string{`"ff_lng" numeric(10,6)`, `"ff_lat" numeric(10,6)`}},
 		{"serial", nil, []string{`"ff" varchar(64) NOT NULL DEFAULT ''`}},
+		{"dataSource", nil, []string{`"ff" varchar(64) NOT NULL DEFAULT ''`}},
+		{"dataSource", map[string]any{"multiple": true}, []string{`"ff" varchar(64)[]`}},
 		{"attachment", nil, []string{`"ff" bigint[]`}},
 		{"lookup", nil, []string{`"ff_id" bigint NOT NULL DEFAULT 0`}},
 		{"masterDetail", nil, nil},
@@ -120,5 +125,115 @@ func TestNumberPrecisionGuard(t *testing.T) {
 func TestEntityTableName(t *testing.T) {
 	if EntityTableName("customer") != "ya_entity_customer" {
 		t.Fatal("表名规则错误")
+	}
+}
+
+func TestComputeDefaultReferenceAliases(t *testing.T) {
+	department := &model.EntityField{
+		Type:          "department",
+		PropsJSON:     map[string]any{"multiple": true},
+		DefaultSource: "填单人部门",
+	}
+	got := ComputeDefault(department, 7, 12)
+	ids, ok := got.([]int64)
+	if !ok || len(ids) != 1 || ids[0] != 12 {
+		t.Fatalf("multiple filler dept = %#v, want []int64{12}", got)
+	}
+
+	member := &model.EntityField{Type: "member", DefaultSource: "当前用户"}
+	if got := ComputeDefault(member, 7, 12); got != int64(7) {
+		t.Fatalf("current user = %#v, want 7", got)
+	}
+
+	fixed := &model.EntityField{
+		Type:          "input",
+		PropsJSON:     map[string]any{"default_value": "默认值"},
+		DefaultSource: "固定值",
+	}
+	if got := ComputeDefault(fixed, 7, 12); got != "默认值" {
+		t.Fatalf("fixed default = %#v, want 默认值", got)
+	}
+}
+
+func TestNormalizeDefaultSourceReferenceAliases(t *testing.T) {
+	cases := map[string]string{
+		"":        "",
+		"无":       "",
+		"固定值":     DefaultSourceFixed,
+		"自定义":     DefaultSourceFixed,
+		"特定日期":    DefaultSourceFixed,
+		"当前用户":    DefaultSourceUser,
+		"填单人":     DefaultSourceUser,
+		"当前部门":    DefaultSourceDept,
+		"填单人部门":   DefaultSourceFillerDept,
+		"填写当天":    DefaultSourceDate,
+		"填写前一天":   DefaultSourceDatePrev,
+		"填写后一天":   DefaultSourceDateNext,
+		"当天时间":    DefaultSourceTime,
+		"填写当时":    DefaultSourceDatetime,
+		"提单时间":    DefaultSourceDatetime,
+		"fill er": "invalid",
+	}
+	for raw, want := range cases {
+		got, ok := NormalizeDefaultSource(raw)
+		if want == "invalid" {
+			if ok {
+				t.Fatalf("NormalizeDefaultSource(%q) = %q, want invalid", raw, got)
+			}
+			continue
+		}
+		if !ok || got != want {
+			t.Fatalf("NormalizeDefaultSource(%q) = %q, ok=%v, want %q", raw, got, ok, want)
+		}
+	}
+}
+
+func TestComputeDefaultFixedKeyCompatibility(t *testing.T) {
+	cases := []struct {
+		name  string
+		props map[string]any
+		want  string
+	}{
+		{name: "default_value", props: map[string]any{"default_value": "A"}, want: "A"},
+		{name: "customDefaultValue", props: map[string]any{"customDefaultValue": "B"}, want: "B"},
+		{name: "defaultValue", props: map[string]any{"defaultValue": "C"}, want: "C"},
+		{
+			name:  "default_value wins over stale customDefaultValue",
+			props: map[string]any{"default_value": "NEW", "customDefaultValue": "OLD"},
+			want:  "NEW",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &model.EntityField{Type: "input", DefaultSource: DefaultSourceFixed, PropsJSON: tt.props}
+			if got := ComputeDefault(f, 1, 2); got != tt.want {
+				t.Fatalf("ComputeDefault = %#v, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestComputeDefaultTemporalSources(t *testing.T) {
+	now := time.Now()
+	dateField := &model.EntityField{Type: "date", DefaultSource: "填写当天"}
+	if got := ComputeDefault(dateField, 1, 2); got != now.Format("2006-01-02") {
+		t.Fatalf("date default = %#v", got)
+	}
+	prev := &model.EntityField{Type: "date", DefaultSource: "填写前一天"}
+	if got := ComputeDefault(prev, 1, 2); got != now.AddDate(0, 0, -1).Format("2006-01-02") {
+		t.Fatalf("date prev default = %#v", got)
+	}
+	next := &model.EntityField{Type: "date", DefaultSource: "填写后一天"}
+	if got := ComputeDefault(next, 1, 2); got != now.AddDate(0, 0, 1).Format("2006-01-02") {
+		t.Fatalf("date next default = %#v", got)
+	}
+	timeField := &model.EntityField{Type: "time", DefaultSource: "当天时间"}
+	gotTime, ok := ComputeDefault(timeField, 1, 2).(string)
+	if !ok || len(gotTime) != len("15:04:05") {
+		t.Fatalf("time default = %#v", gotTime)
+	}
+	datetimeField := &model.EntityField{Type: "datetime", DefaultSource: "提单时间"}
+	if got, ok := ComputeDefault(datetimeField, 1, 2).(time.Time); !ok || got.IsZero() {
+		t.Fatalf("datetime default = %#v", got)
 	}
 }

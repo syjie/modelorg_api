@@ -2,11 +2,13 @@ package main
 
 import (
 	"log"
+	"time"
 
 	"modelorg-api/internal/config"
 	"modelorg-api/internal/database"
 	"modelorg-api/internal/router"
 	"modelorg-api/internal/service/system"
+	"modelorg-api/internal/service/workflow"
 
 	"github.com/joho/godotenv"
 )
@@ -31,6 +33,7 @@ func main() {
 	if err := system.EnsureSuperAdmin(db, cfg); err != nil {
 		log.Fatalf("seed super admin: %v", err)
 	}
+	workflow.StartBackground(db, time.Duration(cfg.WorkerInterval)*time.Second)
 
 	r := router.New(cfg, db, ddlDB)
 	if err := r.Run(":" + cfg.AppPort); err != nil {

@@ -2,7 +2,9 @@ package system
 
 import (
 	"errors"
+	"time"
 
+	"modelorg-api/internal/audit"
 	"modelorg-api/internal/config"
 	"modelorg-api/internal/model"
 	"modelorg-api/internal/pkg/jwt"
@@ -15,6 +17,8 @@ var (
 	ErrUserNotFound = errors.New("用户不存在")
 	ErrUserDisabled = errors.New("用户已停用")
 	ErrBadPassword  = errors.New("用户名或密码错误")
+	// ErrOldPasswordWrong 原密码不正确。
+	ErrOldPasswordWrong = errors.New("原密码不正确")
 )
 
 // Login 校验本地账号密码并签发 JWT。
@@ -62,4 +66,54 @@ func EnsureSuperAdmin(db *gorm.DB, cfg *config.Config) error {
 		Status:       model.UserStatusEnabled,
 		IsSuper:      true,
 	}).Error
+}
+
+// ChangePassword 修改当前登录用户密码：校验原密码、bcrypt 存储并写审计（不含明文）。
+func ChangePassword(db *gorm.DB, uid int64, oldPassword, newPassword string) error {
+	if uid <= 0 {
+		return ErrUserNotFound
+	}
+	if err := validatePassword(newPassword); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var user model.User
+		if err := tx.First(&user, uid).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrUserNotFound
+			}
+			return err
+		}
+		if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(oldPassword)) != nil {
+			return ErrOldPasswordWrong
+		}
+		if err := tx.Model(&user).
+			Updates(map[string]any{
+				"password_hash":        string(hash),
+				"must_change_password": false,
+				"update_time":          time.Now(),
+			}).Error; err != nil {
+			return err
+		}
+		return audit.Record(tx, model.User{}.TableName(), user.ID, model.LogEventUpdate, "password", "", "已修改", uid)
+	})
+}
+
+// GetMustChangePassword 查询用户是否需要在下次登录时强制修改密码。
+func GetMustChangePassword(db *gorm.DB, uid int64) (bool, error) {
+	if uid <= 0 {
+		return false, ErrUserNotFound
+	}
+	var user model.User
+	if err := db.Select("id", "must_change_password").First(&user, uid).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, ErrUserNotFound
+		}
+		return false, err
+	}
+	return user.MustChangePassword, nil
 }

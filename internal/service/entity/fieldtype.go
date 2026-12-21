@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"modelorg-api/internal/model"
 )
 
-// 一期字段类型白名单（19 种，与实施方案第七节映射表一致）。
+// 字段类型白名单（实体列类型，覆盖表单设计器全部数据控件）。
 var FieldTypes = []string{
 	"input", "textarea", "richtext", "number", "date", "datetime", "time",
-	"select", "radio", "switch", "checkbox",
+	"datetimerange", "select", "radio", "switch", "checkbox", "cascader",
 	"member", "department", "region", "location", "serial",
-	"attachment", "lookup", "masterDetail",
+	"dataSource", "attachment", "lookup", "masterDetail",
 }
 
 // 系统标准列：每张实体表统一携带，不允许业务字段占用。
@@ -33,7 +34,7 @@ var (
 	ErrInvalidFieldName = errors.New("字段名不合法：小写字母开头，仅允许小写字母/数字/下划线，2-64 位")
 	ErrInvalidAPIName   = errors.New("API 名称不合法：小写字母开头，仅允许小写字母/数字/下划线，2-64 位")
 	ErrReservedField    = errors.New("字段名与系统标准列冲突")
-	ErrInvalidFieldType = errors.New("字段类型不在一期白名单内")
+	ErrInvalidFieldType = errors.New("字段类型不在白名单内")
 	ErrLabelRequired    = errors.New("字段中文名（label）不能为空")
 )
 
@@ -81,8 +82,9 @@ type Column struct {
 }
 
 // ColumnSpecs 计算字段的物理列定义。
-// location 产生两列（{field}_lng / {field}_lat）；lookup 产生 {field}_id + 索引；
-// masterDetail 不产生父表列。多值字段（member/department/region + multiple）落数组列。
+// location 产生两列（{field}_lng / {field}_lat），datetimerange 产生两列
+// （{field}_start / {field}_end），lookup 产生 {field}_id + 索引；masterDetail
+// 不产生父表列。多值字段（member/department/region/dataSource + multiple）落数组列。
 func ColumnSpecs(f *model.EntityField) ([]Column, error) {
 	if err := IsValidFieldName(f.Field); err != nil {
 		return nil, err
@@ -105,11 +107,18 @@ func ColumnSpecs(f *model.EntityField) ([]Column, error) {
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" timestamptz`, f.Field)}}, nil
 	case "time":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" time`, f.Field)}}, nil
+	case "datetimerange":
+		return []Column{
+			{Name: f.Field + "_start", DDL: fmt.Sprintf(`"%s" timestamptz`, f.Field+"_start")},
+			{Name: f.Field + "_end", DDL: fmt.Sprintf(`"%s" timestamptz`, f.Field+"_end")},
+		}, nil
 	case "select", "radio":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64) NOT NULL DEFAULT ''`, f.Field)}}, nil
 	case "switch":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" boolean NOT NULL DEFAULT false`, f.Field)}}, nil
 	case "checkbox":
+		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64)[]`, f.Field)}}, nil
+	case "cascader":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64)[]`, f.Field)}}, nil
 	case "member", "department":
 		if multi {
@@ -127,6 +136,11 @@ func ColumnSpecs(f *model.EntityField) ([]Column, error) {
 			{Name: f.Field + "_lat", DDL: fmt.Sprintf(`"%s" numeric(10,6)`, f.Field+"_lat")},
 		}, nil
 	case "serial":
+		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64) NOT NULL DEFAULT ''`, f.Field)}}, nil
+	case "dataSource":
+		if multi {
+			return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64)[]`, f.Field)}}, nil
+		}
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64) NOT NULL DEFAULT ''`, f.Field)}}, nil
 	case "attachment":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" bigint[]`, f.Field)}}, nil
@@ -203,30 +217,96 @@ func toInt(v any) (int, error) {
 
 // 默认值来源（default_source）。
 const (
-	DefaultSourceFixed    = "fixed"
-	DefaultSourceUser     = "user"
-	DefaultSourceDept     = "dept"
-	DefaultSourceDate     = "date"
-	DefaultSourceDatetime = "datetime"
+	DefaultSourceFixed      = "fixed"
+	DefaultSourceUser       = "user"
+	DefaultSourceDept       = "dept"
+	DefaultSourceFillerDept = "filler_dept"
+	DefaultSourceDate       = "date"
+	DefaultSourceDatePrev   = "date_prev"
+	DefaultSourceDateNext   = "date_next"
+	DefaultSourceTime       = "time"
+	DefaultSourceDatetime   = "datetime"
 )
+
+// NormalizeDefaultSource 统一默认值来源的内部编码，并兼容参考项目的中文口径。
+func NormalizeDefaultSource(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "无", "none":
+		return "", true
+	case "fixed", "custom", "固定值", "自定义", "特定日期":
+		return DefaultSourceFixed, true
+	case "user", "current_user", "filler", "当前用户", "填单人":
+		return DefaultSourceUser, true
+	case "dept", "current_dept", "当前部门":
+		return DefaultSourceDept, true
+	case "filler_dept", "填单人部门":
+		return DefaultSourceFillerDept, true
+	case "date", "current_date", "当前日期", "填写当天":
+		return DefaultSourceDate, true
+	case "date_prev", "current_date_prev", "填写前一天":
+		return DefaultSourceDatePrev, true
+	case "date_next", "current_date_next", "填写后一天":
+		return DefaultSourceDateNext, true
+	case "time", "current_time", "当前时间", "当天时间":
+		return DefaultSourceTime, true
+	case "datetime", "current_datetime", "当前日期时间", "填写当时", "提单时间":
+		return DefaultSourceDatetime, true
+	default:
+		return "", false
+	}
+}
+
+// ResolveFixedDefaultValue 读取固定默认值，优先实体字段默认值 default_value，
+// 兼容参考项目 customDefaultValue 与旧字段 defaultValue。
+func ResolveFixedDefaultValue(props map[string]any) (any, bool) {
+	if props == nil {
+		return nil, false
+	}
+	for _, key := range []string{"default_value", "customDefaultValue", "defaultValue"} {
+		if value, exists := props[key]; exists {
+			return value, true
+		}
+	}
+	return nil, false
+}
 
 // ComputeDefault 计算字段默认值；无默认值返回 nil。
 func ComputeDefault(f *model.EntityField, uid, deptID int64) any {
-	switch f.DefaultSource {
+	source, ok := NormalizeDefaultSource(f.DefaultSource)
+	if !ok {
+		return nil
+	}
+	switch source {
 	case DefaultSourceFixed:
-		if f.PropsJSON == nil {
-			return nil
+		if value, exists := ResolveFixedDefaultValue(f.PropsJSON); exists {
+			return value
 		}
-		return f.PropsJSON["default_value"]
+		return nil
 	case DefaultSourceUser:
-		return uid
-	case DefaultSourceDept:
-		return deptID
+		return defaultIDValue(f, uid)
+	case DefaultSourceDept, DefaultSourceFillerDept:
+		return defaultIDValue(f, deptID)
 	case DefaultSourceDate:
 		return time.Now().Format("2006-01-02")
+	case DefaultSourceDatePrev:
+		return time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	case DefaultSourceDateNext:
+		return time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+	case DefaultSourceTime:
+		return time.Now().Format("15:04:05")
 	case DefaultSourceDatetime:
 		return time.Now()
 	default:
 		return nil
 	}
+}
+
+func defaultIDValue(f *model.EntityField, id int64) any {
+	if id <= 0 {
+		return nil
+	}
+	if (f.Type == "member" || f.Type == "department") && propsBool(f.PropsJSON, "multiple") {
+		return []int64{id}
+	}
+	return id
 }

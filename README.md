@@ -15,8 +15,11 @@
 3. 启动：
 
    ```bash
-   make run
+   make dev
    ```
+
+   `make dev` 会监听 Go 源码和迁移 SQL，修改后自动重新编译并重启后端。
+   不需要热重载时可使用 `make run`。
 
 4. 冒烟：
 
@@ -49,27 +52,167 @@ test/                 临时测试（不入库）
 - 表名前缀 `ya_`，单数命名，小写下划线。
 - 实体（Entity）动态表与 DDL 发布已落地（阶段 1）：元数据在 `ya_entity*`，业务数据在 `ya_entity_{api_name}` 物理表（真实列，JSON 仅元数据）。
 
+## 管理与应用边界
+
+- 管理端 API 统一位于 `/api/v1/admin/*`，并由后端按数据库当前用户状态校验超级管理员；
+  JWT 中的角色声明不能绕过已撤销的管理权限。
+- 实体配置在 `/api/v1/admin/entities`，流程配置在 `/api/v1/admin/flows`，
+  用户/部门/角色/菜单/日志在 `/api/v1/admin/system`。
+- 应用运行保留 `/api/v1/entity/:id/data...`、`/api/v1/flow/instances...` 与流程发起接口。
+  实体和流程目标必须已发布；普通用户还需拥有角色授予的对应应用菜单。
+- 菜单使用 `target_type`、`target_key`、`target_id` 描述目标，`path` 由后端派生；
+  `/api/v1/menus` 返回过滤后的应用菜单，`/api/v1/admin/system/menus` 返回完整配置树。
+- 旧配置接口保留为仅超管可用的兼容别名：实体配置 `/api/v1/entity*`、流程配置
+  `/api/v1/flow/definitions*`、系统管理写操作 `/api/v1/users|depts|roles|menus|logs*`；
+  应用端只读 `GET /api/v1/users`、`GET /api/v1/depts`、`GET /api/v1/menus` 保留为登录态运行入口。
+
 ## 实体模组 API
 
+管理端配置（`/api/v1/admin/entities`，仅超管）：
+
 ```text
-POST   /api/v1/entity                    创建实体（草稿）
-GET    /api/v1/entity                    实体列表（ACL 过滤）
-GET    /api/v1/entity/:id                实体详情（字段/关系/布局/权限）
-PUT    /api/v1/entity/:id                更新元数据
-POST   /api/v1/entity/:id/publish        dry_run=true 预览 DDL / false 执行发布
-POST   /api/v1/entity/:id/offline        下架（表与列保留）
-POST   /api/v1/entity/:id/fields         新增字段（已发布实体即时加列）
-PUT    /api/v1/entity/fields/:fieldId    编辑字段（已发布禁改类型/多值/字段名）
-POST   /api/v1/entity/fields/:fieldId/disable  停用字段（列保留）
-GET/POST /api/v1/entity/:id/data         记录列表 / 新建
-GET/PUT/DELETE /api/v1/entity/:id/data/:dataId  详情 / 更新（乐观锁）/ 软删除
+POST   /api/v1/admin/entities                    创建实体（草稿）
+GET    /api/v1/admin/entities                    实体配置列表
+GET    /api/v1/admin/entities/:id                实体配置详情（字段/关系/布局/权限）
+PUT    /api/v1/admin/entities/:id                更新元数据
+POST   /api/v1/admin/entities/:id/publish        dry_run=true 预览 DDL / false 执行发布
+POST   /api/v1/admin/entities/:id/offline        下架（表与列保留）
+POST   /api/v1/admin/entities/:id/fields         新增字段（已发布实体即时加列）
+PUT    /api/v1/admin/entities/fields/:fieldId    编辑字段（已发布禁改类型/多值/字段名）
+POST   /api/v1/admin/entities/fields/:fieldId/disable  停用字段（列保留）
+GET/PUT /api/v1/admin/entities/:id/layouts/:layoutType 读取/保存布局（new/detail/list/mobile）
 ```
 
-要点：字段类型 19 种；`lookup` 落 `{field}_id` 并批量解析展示标题；`masterDetail` 走从实体表 + `master_id`；
+应用端运行（登录态；目标实体需已发布，普通用户还需对应实体或已发布流程菜单）：
+
+```text
+GET    /api/v1/entity/:id                        运行态实体元数据
+GET    /api/v1/entity/:id/layouts/:layoutType    运行态布局
+GET/POST /api/v1/entity/:id/data                 记录列表 / 新建
+GET/PUT/DELETE /api/v1/entity/:id/data/:dataId   详情 / 更新（乐观锁）/ 软删除
+GET    /api/v1/entity/:id/export                 导出 xlsx
+GET    /api/v1/entity/:id/import-template        下载导入模板
+POST   /api/v1/entity/:id/import                 导入 xlsx/csv
+```
+
+兼容别名（仅超管）：旧实体配置接口 `/api/v1/entity`（创建/列表）、`PUT /api/v1/entity/:id`、
+`POST /api/v1/entity/:id/publish|offline`、`/api/v1/entity/:id/fields`、
+`/api/v1/entity/fields/:fieldId`（编辑/停用）与 `PUT /api/v1/entity/:id/layouts/:layoutType`；
+`GET /api/v1/entity/:id` 及其布局/数据接口是应用端运行路由，不作为旧配置别名。
+
+```text
+POST/GET /api/v1/entity                  旧实体创建/列表（兼容别名，仅超管）
+PUT    /api/v1/entity/:id                旧实体编辑（兼容别名，仅超管）
+POST   /api/v1/entity/:id/publish        兼容别名（仅超管）
+POST   /api/v1/entity/:id/offline        兼容别名（仅超管）
+POST   /api/v1/entity/:id/fields         兼容别名（仅超管）
+PUT    /api/v1/entity/fields/:fieldId    兼容别名（仅超管）
+POST   /api/v1/entity/fields/:fieldId/disable  兼容别名（仅超管）
+PUT    /api/v1/entity/:id/layouts/:layoutType  兼容别名（仅超管）
+```
+
+要点：实体字段类型 22 种，覆盖表单设计器全部 33 个数据/布局控件；`lookup` 落 `{field}_id` 并批量解析展示标题；`masterDetail` 走从实体表 + `master_id`；
 发布引擎单事务 DDL + 元数据、`pg_advisory_xact_lock` 防并发，独立 DDL 账号用 `DDL_DB_*` 配置（未配回退业务连接，仅限开发）；
 行内编辑单格 patch + `update_time` 乐观锁。
 
+布局 `schema_json.fields` 保存字段顺序、显隐与宽度（`full|half|third`），保存时校验实体字段白名单并记录字段级审计。
+
+## 流程模组 API（阶段 2）
+
+```text
+POST   /api/v1/admin/flows/definitions            创建流程（reference 引用实体 / self 自建私有实体表单）
+GET    /api/v1/admin/flows/definitions            管理端流程列表
+GET/PUT /api/v1/admin/flows/definitions/:id       详情 / 基础信息
+PUT    /api/v1/admin/flows/definitions/:id/design  事务保存表单/填单/流程设计
+PUT    /api/v1/admin/flows/definitions/:id/nodes   保存节点（start/approval/cc/condition/end）
+POST   /api/v1/admin/flows/definitions/:id/publish|offline  发布 / 下架
+GET    /api/v1/admin/flows/definitions/:id/versions          流程设计版本历史
+GET    /api/v1/admin/flows/definitions/:id/versions/:versionId  读取完整设计快照
+POST   /api/v1/admin/flows/definitions/:id/versions/:versionId/rollback  恢复历史版本
+POST   /api/v1/admin/flows/reconcile              手动触发流程回写对账补漏（仅超管）
+GET    /api/v1/flow/definitions                   应用端已发布流程列表（菜单权限过滤）
+GET    /api/v1/flow/definitions/:id               应用端已发布流程详情
+POST   /api/v1/flow/definitions/:id/instances     发起（绑定已有记录或 data 新建记录，支持草稿）
+GET    /api/v1/flow/instances                     列表（scope=all|todo|done|started|cc）
+GET    /api/v1/flow/instances/:id                 实例详情（记录/节点/任务/意见/抄送/日志/权限）
+POST   /api/v1/flow/instances/:id/tasks/:taskId/approve|reject  审批 / 驳回
+POST   /api/v1/flow/instances/:id/submit|resubmit|withdraw|pause|resume|urge|close
+POST   /api/v1/flow/instances/:id/comments|transfer             评论 / 转办
+POST   /api/v1/flow/instances/:id/ccs/:ccId/read                抄送已读
+```
+
+要点：流程配置接口统一使用 `/api/v1/admin/flows/*`（旧 `/api/v1/flow/definitions/*` 配置接口及 `/api/v1/flow/reconcile` 为超管兼容别名）；创建、保存（有变化）、发布、恢复设计时自动生成包含基础信息、`settings_json`、表单设计、填单设置和流程设定的完整快照，草稿和下架状态可恢复，已发布状态只读；设计保存按规范化内容做幂等比较，内容未变化不新增版本、不重建运行节点且节点 ID 不变，实际变化才替换节点并生成版本。实例只存 `entity_id/record_id` 引用，表单数据统一落实体表；节点权限与实体 ACL 叠加；同节点多人任务全部通过后推进；条件分支按 `condition_json` 走 `next_node_key/else_node_key`；回写按 `(instance_id,event,version)` 幂等；状态机 0 草稿 / 1 审批中 / 2 通过 / 3 退审 / 4 关闭。
+
+## 支撑能力 API（阶段 3）
+
+```text
+POST   /api/v1/attachments                 上传（multipart file，可带 entity_id/record_id）
+GET    /api/v1/attachments/:id             下载文件流
+GET    /api/v1/attachments                 按 ids 或 entity_id/record_id 查询
+GET    /api/v1/messages                    消息列表 / 未读筛选
+GET    /api/v1/messages/unread-count       未读数
+POST   /api/v1/messages                    发送消息
+POST   /api/v1/messages/:id/read           标记已读（/messages/read-all 全部已读）
+DELETE /api/v1/messages/:id                删除消息
+GET    /api/v1/entity/:id/export           导出 xlsx（字段白名单 + can_view）
+GET    /api/v1/entity/:id/import-template  下载导入模板
+POST   /api/v1/entity/:id/import           导入 xlsx/csv（逐行校验，失败行汇总）
+```
+
+附件存储目录由 `ATTACHMENT_DIR` 配置（默认 `./uploads`）；流程任务生成、抄送、驳回与审批通过会自动写入站内消息（`biz_type=flow_instance`）。
+
+## 系统管理 API（阶段 0 收口）
+
+管理端接口统一为 `/api/v1/admin/system/*`（仅超管；后端按数据库当前用户状态校验，非超管返回 `code=403`）：
+
+```text
+GET/POST /api/v1/admin/system/users                     用户分页（keyword/dept_id/status）/ 新建
+PUT/DELETE /api/v1/admin/system/users/:id               编辑 / 停用（不能停用自己或最后一个超管）
+POST   /api/v1/admin/system/users/:id/reset-password    重置密码
+GET    /api/v1/admin/system/users/import-template       下载用户导入模板（xlsx）
+POST   /api/v1/admin/system/users/import                批量导入用户（file + default_password，逐行汇总）
+GET/POST /api/v1/admin/system/depts                     部门列表 / 新建（含负责人 leader_uid）
+PUT/DELETE /api/v1/admin/system/depts/:id               编辑 / 删除（有子部门或用户时拦截）
+GET/POST /api/v1/admin/system/roles                     角色列表（含 menu_ids/user_count）/ 新建
+PUT/DELETE /api/v1/admin/system/roles/:id               编辑 / 删除（绑定用户时拦截）
+PUT    /api/v1/admin/system/roles/:id/menus             角色菜单授权（全量替换）
+GET/POST /api/v1/admin/system/menus                     完整菜单树（含停用/下架目标）/ 新建
+PUT/DELETE /api/v1/admin/system/menus/:id               编辑 / 删除（有子菜单时拦截）
+GET    /api/v1/admin/system/logs                        审计日志分页筛选（仅超管）
+```
+
+应用端只读入口（登录态）：
+
+```text
+GET    /api/v1/menus                       当前用户可见的启用菜单树（目标必须可用，普通用户按角色授权 + 父级闭包）
+GET    /api/v1/users                       人员选择列表（分页；当前仅要求登录态，不按超管限制）
+GET    /api/v1/depts                       部门选择列表（当前仅要求登录态，不按超管限制）
+GET    /api/v1/dashboard/summary           工作台聚合（已发布对象/流程、待办、未读、最近流程）
+POST   /api/v1/auth/change-password        修改本人登录密码（校验原密码）
+```
+
+兼容别名（仅超管）：`/api/v1/users`（除 GET 外的写操作与导入）、`/api/v1/depts`（写操作）、
+`/api/v1/roles*`、`/api/v1/menus`（写操作）、`/api/v1/logs`、`/api/v1/flow/reconcile`；
+其中 `GET /api/v1/users`、`GET /api/v1/depts`、`GET /api/v1/menus` 保持为应用端只读入口。
+
+```text
+POST/PUT/DELETE /api/v1/users*             兼容别名（仅超管）
+POST/PUT/DELETE /api/v1/depts*             兼容别名（仅超管）
+GET/POST/PUT/DELETE /api/v1/roles*         兼容别名（仅超管）
+POST/PUT/DELETE /api/v1/menus*             兼容别名（仅超管）
+GET    /api/v1/logs                        兼容别名（仅超管）
+POST   /api/v1/flow/reconcile              兼容别名（仅超管）
+```
+
+全部管理写操作仅超管可用（403），写操作落 `ya_system_log`；密码 bcrypt 存储且不回传。
+`GET /auth/me` 返回 `must_change_password`：批量导入用户与管理员重置密码后为 `true`，用户改密成功后清零。
+
+流程后台任务随服务启动（`WORKER_INTERVAL_SECONDS`，默认 60 秒）：扫描超时待办并发送提醒消息/写流程日志，同时执行回写对账幂等补漏。
+
 golden 验收口径清单见 `docs/golden_checklist.md`。
+
+阶段 2 / 3 前后端接口契约见 `docs/stage2_stage3_contract.md`。
+系统管理接口契约见 `docs/system_contract.md`。
 
 ## 本地冒烟（无 root 免安装 PG）
 

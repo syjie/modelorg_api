@@ -2,6 +2,7 @@ package entity
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,6 +58,11 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 	}
 	in.Field = strings.TrimSpace(in.Field)
 	in.Label = strings.TrimSpace(in.Label)
+	defaultSource, ok := NormalizeDefaultSource(in.DefaultSource)
+	if !ok {
+		return nil, fmt.Errorf("default_source 不合法：%s", in.DefaultSource)
+	}
+	in.DefaultSource = defaultSource
 	if err := validateFieldInputBasics(in); err != nil {
 		return nil, err
 	}
@@ -151,8 +157,13 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 	if in.Label == "" {
 		return ErrLabelRequired
 	}
-	if in.DefaultSource != "" && !validDefaultSource(in.DefaultSource) {
+	defaultSource, ok := NormalizeDefaultSource(in.DefaultSource)
+	if !ok {
 		return fmt.Errorf("default_source 不合法：%s", in.DefaultSource)
+	}
+	in.DefaultSource = defaultSource
+	if err := validateValidationRules(in.ValidateJSON); err != nil {
+		return err
 	}
 
 	if e.Status == model.EntityStatusPublished {
@@ -254,12 +265,8 @@ func mergeFieldUpdate(f *model.EntityField, in FieldUpdateInput) {
 }
 
 func validDefaultSource(s string) bool {
-	switch s {
-	case DefaultSourceFixed, DefaultSourceUser, DefaultSourceDept, DefaultSourceDate, DefaultSourceDatetime:
-		return true
-	default:
-		return false
-	}
+	_, ok := NormalizeDefaultSource(s)
+	return ok
 }
 
 // validateRelationRequired lookup/masterDetail 字段必须配置关联关系。
@@ -290,6 +297,20 @@ func validateFieldInputBasics(in FieldInput) error {
 	}
 	if in.DefaultSource != "" && !validDefaultSource(in.DefaultSource) {
 		return fmt.Errorf("default_source 不合法：%s", in.DefaultSource)
+	}
+	if err := validateValidationRules(in.ValidateJSON); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateValidationRules(rules map[string]any) error {
+	pattern, ok := ruleString(rules, "pattern")
+	if !ok || pattern == "" {
+		return nil
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("validate_json.pattern 不是合法正则：%w", err)
 	}
 	return nil
 }

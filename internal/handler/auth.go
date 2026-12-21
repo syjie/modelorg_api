@@ -18,6 +18,12 @@ type LoginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
 
+// ChangePasswordRequest 修改本人密码入参。
+type ChangePasswordRequest struct {
+	OldPassword string `json:"old_password" binding:"required"`
+	NewPassword string `json:"new_password" binding:"required"`
+}
+
 func Login(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req LoginRequest
@@ -43,12 +49,60 @@ func Login(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	}
 }
 
-func Me(c *gin.Context) {
-	response.OK(c, gin.H{
-		"uid":      c.GetInt64(middleware.CtxUID),
-		"username": c.GetString(middleware.CtxUsername),
-		"nickname": c.GetString(middleware.CtxNickname),
-		"dept_id":  c.GetInt64(middleware.CtxDeptID),
-		"is_super": c.GetBool(middleware.CtxIsSuper),
-	})
+// Me 返回当前登录用户信息（含首次登录强制改密标记）。
+func Me(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		uid := c.GetInt64(middleware.CtxUID)
+		mustChangePassword := false
+		if db != nil && uid > 0 {
+			value, err := system.GetMustChangePassword(db, uid)
+			if err != nil {
+				switch {
+				case errors.Is(err, system.ErrUserNotFound):
+					response.Error(c, 400, "用户不存在")
+				default:
+					log.Printf("auth me error: %v", err)
+					response.Error(c, 500, "获取用户信息失败")
+				}
+				return
+			}
+			mustChangePassword = value
+		}
+		response.OK(c, gin.H{
+			"uid":                  uid,
+			"username":             c.GetString(middleware.CtxUsername),
+			"nickname":             c.GetString(middleware.CtxNickname),
+			"dept_id":              c.GetInt64(middleware.CtxDeptID),
+			"is_super":             c.GetBool(middleware.CtxIsSuper),
+			"must_change_password": mustChangePassword,
+		})
+	}
+}
+
+// ChangePassword 修改当前登录用户密码。
+func ChangePassword(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var req ChangePasswordRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		err := system.ChangePassword(db, c.GetInt64(middleware.CtxUID), req.OldPassword, req.NewPassword)
+		if err != nil {
+			switch {
+			case errors.Is(err, system.ErrOldPasswordWrong):
+				response.Error(c, 400, "原密码不正确")
+			case errors.Is(err, system.ErrPasswordTooShort),
+				errors.Is(err, system.ErrPasswordTooLong):
+				response.Error(c, 400, err.Error())
+			case errors.Is(err, system.ErrUserNotFound):
+				response.Error(c, 400, "用户不存在")
+			default:
+				log.Printf("change password error: %v", err)
+				response.Error(c, 500, "修改密码失败")
+			}
+			return
+		}
+		response.OK(c, gin.H{"ok": true})
+	}
 }

@@ -45,3 +45,19 @@ func TestValidateRelationRequired(t *testing.T) {
 		t.Fatalf("lookup 非法：%v", err)
 	}
 }
+
+func TestValidateFieldInputBasicsRejectsInvalidPattern(t *testing.T) {
+	in := FieldInput{
+		Field:        "code",
+		Type:         "input",
+		Label:        "编码",
+		ValidateJSON: map[string]any{"pattern": "["},
+	}
+	if err := validateFieldInputBasics(in); err == nil {
+		t.Fatal("非法正则应在字段保存时被拒绝")
+	}
+	in.ValidateJSON = map[string]any{"pattern": `^[A-Z]+$`}
+	if err := validateFieldInputBasics(in); err != nil {
+		t.Fatalf("合法正则应通过：%v", err)
+	}
+}

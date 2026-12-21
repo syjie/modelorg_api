@@ -20,29 +20,36 @@ func New(cfg *config.Config, db, ddlDB *gorm.DB) *gin.Engine {
 	api.POST("/auth/login", handler.Login(db, cfg))
 
 	authed := api.Group("")
-	authed.Use(middleware.Auth(cfg))
+	authed.Use(middleware.Auth(cfg, db))
 	{
-		authed.GET("/auth/me", handler.Me)
-		authed.GET("/users", handler.UserList(db))
-		authed.GET("/depts", handler.DeptList(db))
+		authed.GET("/auth/me", handler.Me(db))
+		authed.POST("/auth/change-password", handler.ChangePassword(db))
+		authed.GET("/dashboard/summary", handler.DashboardSummary(db))
 
-		// 实体模组
-		authed.POST("/entity", handler.EntityCreate(db))
-		authed.GET("/entity", handler.EntityList(db))
-		authed.GET("/entity/:id", handler.EntityDetail(db))
-		authed.PUT("/entity/:id", handler.EntityUpdate(db))
-		authed.POST("/entity/:id/publish", handler.EntityPublish(db, ddlDB))
-		authed.POST("/entity/:id/offline", handler.EntityOffline(db))
+		// 应用端：菜单树、选项与运行能力
+		handler.RegisterSystemAppRoutes(authed, db)
+		handler.RegisterEntityAppRoutes(authed, db)
+		handler.RegisterEntityTransferRoutes(authed, db)
+		handler.RegisterAttachmentRoutes(authed, db)
+		handler.RegisterMessageRoutes(authed, db)
+		handler.RegisterFlowAppRoutes(authed, db)
+	}
 
-		authed.POST("/entity/:id/fields", handler.FieldAdd(db, ddlDB))
-		authed.PUT("/entity/fields/:fieldId", handler.FieldUpdate(db, ddlDB))
-		authed.POST("/entity/fields/:fieldId/disable", handler.FieldDisable(db))
+	admin := authed.Group("/admin")
+	admin.Use(middleware.SuperOnly())
+	{
+		handler.RegisterEntityAdminRoutes(admin.Group("/entities"), db, ddlDB)
+		handler.RegisterFlowAdminRoutes(admin.Group("/flows"), db)
+		handler.RegisterSystemAdminRoutes(admin.Group("/system"), db)
+	}
 
-		authed.GET("/entity/:id/data", handler.EntityDataList(db))
-		authed.POST("/entity/:id/data", handler.EntityDataCreate(db))
-		authed.GET("/entity/:id/data/:dataId", handler.EntityDataGet(db))
-		authed.PUT("/entity/:id/data/:dataId", handler.EntityDataUpdate(db))
-		authed.DELETE("/entity/:id/data/:dataId", handler.EntityDataDelete(db))
+	// 旧配置路由作为兼容别名，同样仅超管可用
+	legacyAdmin := authed.Group("")
+	legacyAdmin.Use(middleware.SuperOnly())
+	{
+		handler.RegisterSystemLegacyAdminRoutes(legacyAdmin, db)
+		handler.RegisterEntityLegacyAdminRoutes(legacyAdmin, db, ddlDB)
+		handler.RegisterFlowLegacyAdminRoutes(legacyAdmin, db)
 	}
 	return r
 }

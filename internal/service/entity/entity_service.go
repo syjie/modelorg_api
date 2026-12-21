@@ -196,7 +196,7 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 		)`, roleIDs)
 	}
 
-	var result EntityPage
+	result := EntityPage{List: make([]EntityListItem, 0)}
 	if err := query.Count(&result.Total).Error; err != nil {
 		return result, err
 	}

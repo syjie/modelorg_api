@@ -3,6 +3,8 @@ package entity
 import (
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,8 +95,10 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				continue // 子表数据走从实体，父表不落列
 			}
 			v, has := data[f.Field]
-			if !has {
-				v = ComputeDefault(&f, uid, deptID)
+			if !has || isEmpty(v) {
+				if defaultValue := ComputeDefault(&f, uid, deptID); defaultValue != nil {
+					v = defaultValue
+				}
 			}
 			if f.Type == "serial" {
 				seq, err := NextSerial(tx, e.ID, f.Field, f.PropsJSON)
@@ -103,11 +107,11 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				}
 				v = seq
 			}
-			if isEmpty(v) {
-				continue
-			}
 			if err := validateFieldValue(&f, v); err != nil {
 				return err
+			}
+			if isEmpty(v) {
+				continue
 			}
 			cols, cErr := convertForInsert(&f, v)
 			if cErr != nil {
@@ -167,9 +171,13 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 		if err != nil {
 			return err
 		}
-		updates["update_uid"] = uid
-		updates["update_time"] = time.Now()
-		res := tx.Table(table).Where("id = ? AND is_deleted = 0", recordID).Updates(updates)
+		dbUpdates := make(map[string]any, len(updates)+2)
+		for k, v := range updates {
+			dbUpdates[k] = columnUpdateValue(v)
+		}
+		dbUpdates["update_uid"] = uid
+		dbUpdates["update_time"] = time.Now()
+		res := tx.Table(table).Where("id = ? AND is_deleted = 0", recordID).Updates(dbUpdates)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -186,9 +194,6 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 		}
 		// 字段级审计
 		for k, vv := range updates {
-			if k == "update_uid" || k == "update_time" {
-				continue
-			}
 			if err := audit.Record(tx, table, recordID, model.LogEventUpdate, k,
 				fmt.Sprintf("%v", old[k]), fmt.Sprintf("%v", vv), uid); err != nil {
 				return err
@@ -249,7 +254,7 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 	}
 	order := buildOrder(sort)
 
-	var result RecordPage
+	result := RecordPage{List: make([]map[string]any, 0)}
 	if err := q.Count(&result.Total).Error; err != nil {
 		return result, err
 	}
@@ -332,11 +337,18 @@ func buildRecordUpdates(fields []model.EntityField, patch map[string]any) (map[s
 		if f.IsSystem {
 			continue
 		}
-		if isEmpty(v) {
-			continue
-		}
 		if err := validateFieldValue(&f, v); err != nil {
-			return nil, fmt.Errorf("%s：%w", f.Label, err)
+			return nil, err
+		}
+		if isEmpty(v) {
+			cols, err := emptyColumnValues(&f)
+			if err != nil {
+				return nil, err
+			}
+			for k, vv := range cols {
+				updates[k] = vv
+			}
+			continue
 		}
 		cols, err := convertForInsert(&f, v)
 		if err != nil {
@@ -347,6 +359,18 @@ func buildRecordUpdates(fields []model.EntityField, patch map[string]any) (map[s
 		}
 	}
 	return updates, nil
+}
+
+// columnUpdateValue 将 GORM Updates(map) 无法直接编码的 PG 数组转成显式数组字面量表达式。
+func columnUpdateValue(v any) any {
+	switch x := v.(type) {
+	case []string:
+		return gorm.Expr("?::text[]", pgArrayLiteral(x))
+	case []int64:
+		return gorm.Expr("?::bigint[]", pgArrayLiteralInt(x))
+	default:
+		return v
+	}
 }
 
 // rejectDraftData 草稿实体无物理表，任何数据读写都会落到裸 SQL，统一先做业务校验。
@@ -548,8 +572,12 @@ func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 		raw := row[f.Field]
 		multi := propsBool(f.PropsJSON, "multiple")
 		switch f.Type {
-		case "checkbox", "attachment":
+		case "checkbox", "cascader", "attachment":
 			row[f.Field] = ParsePgArray(raw)
+		case "datetimerange":
+			row[f.Field] = []any{row[f.Field+"_start"], row[f.Field+"_end"]}
+			delete(row, f.Field+"_start")
+			delete(row, f.Field+"_end")
 		case "member", "department":
 			if multi {
 				row[f.Field] = ParsePgArray(raw)
@@ -557,6 +585,12 @@ func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 				row[f.Field] = id
 			}
 		case "region":
+			if multi {
+				row[f.Field] = ParsePgArray(raw)
+			} else {
+				row[f.Field] = toStr(raw)
+			}
+		case "dataSource":
 			if multi {
 				row[f.Field] = ParsePgArray(raw)
 			} else {
@@ -658,7 +692,12 @@ func parseTime(v any) (time.Time, bool) {
 	case time.Time:
 		return x, true
 	case string:
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05.999999-07"} {
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05.999999-07",
+		} {
 			if t, err := time.Parse(layout, x); err == nil {
 				return t, true
 			}
@@ -687,42 +726,447 @@ func isEmpty(v any) bool {
 		return false
 	case int64:
 		return false
+	case time.Time:
+		return x.IsZero()
 	default:
 		return false
 	}
 }
 
-// validateFieldValue 基础校验（required / 长度 / 数值范围 / 正则）。
+// validateFieldValue 基础校验（必填 / 类型 / 长度 / 数值范围 / 格式），提示文案与参考项目保持一致。
 func validateFieldValue(f *model.EntityField, v any) error {
 	vr := f.ValidateJSON
-	if vr == nil {
+	label := strings.TrimSpace(f.Label)
+	if label == "" {
+		label = f.Field
+	}
+	if isEmpty(v) {
+		if ruleBool(vr, "required") || ruleBool(vr, "require") {
+			return fieldValidationErrorWithRules(vr, label, "必填！")
+		}
 		return nil
 	}
-	if b, _ := vr["required"].(bool); b && isEmpty(v) {
-		return fmt.Errorf("%w：%s 必填", ErrValidateFailed, f.Label)
+
+	switch f.Type {
+	case "input", "textarea", "richtext":
+		text := toStr(v)
+		if minLen, ok := ruleInt(vr, "min_length", "min"); ok && len([]rune(text)) < minLen {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("至少填写%d个字符", minLen))
+		}
+		if maxLen, ok := ruleInt(vr, "max_length", "max"); ok && len([]rune(text)) > maxLen {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("最多填写%d个字符", maxLen))
+		}
+		if message := invalidTextFormatMessage(vr, text); message != "" {
+			return fieldValidationErrorWithRules(vr, label, message)
+		}
+	case "number":
+		number, err := toFloat(v)
+		if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
+			return fieldValidationErrorWithRules(vr, label, "必须是数字")
+		}
+		if min, ok := ruleFloat(vr, "min_value", "min"); ok && number < min {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能小于%s", formatValidationNumber(min)))
+		}
+		if max, ok := ruleFloat(vr, "max_value", "max"); ok && number > max {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能大于%s", formatValidationNumber(max)))
+		}
+	case "date":
+		if !isValidDateVariant(v) {
+			return fieldValidationErrorWithRules(vr, label, "日期格式不正确")
+		}
+	case "datetime":
+		if !isValidDateTimeVariant(v) {
+			return fieldValidationErrorWithRules(vr, label, "日期格式不正确")
+		}
+	case "datetimerange":
+		if !isValidDateTimeRangeVariant(v) {
+			return fieldValidationErrorWithRules(vr, label, "日期时间范围格式不正确")
+		}
+	case "time":
+		if !isValidTimeVariant(v) {
+			return fieldValidationErrorWithRules(vr, label, "时间格式不正确")
+		}
+	case "cascader":
+		values, err := toStrSlice(v)
+		if err != nil || len(values) != 2 || strings.TrimSpace(values[0]) == "" || strings.TrimSpace(values[1]) == "" {
+			return fieldValidationErrorWithRules(vr, label, "必须是两级选项")
+		}
 	}
-	if s, ok := v.(string); ok {
-		if maxLen, err := toInt(vr["max_length"]); err == nil && len([]rune(s)) > maxLen {
-			return fmt.Errorf("%w：%s 长度不能超过 %d", ErrValidateFailed, f.Label, maxLen)
-		}
-		if minLen, err := toInt(vr["min_length"]); err == nil && len([]rune(s)) < minLen {
-			return fmt.Errorf("%w：%s 长度不能少于 %d", ErrValidateFailed, f.Label, minLen)
-		}
-		if pattern, _ := vr["pattern"].(string); pattern != "" {
-			if ok, err := regexp.MatchString(pattern, s); err == nil && !ok {
-				return fmt.Errorf("%w：%s 格式不正确", ErrValidateFailed, f.Label)
+
+	if text, ok := scalarText(v); ok {
+		if pattern, _ := ruleString(vr, "pattern"); pattern != "" {
+			compiled, err := regexp.Compile(pattern)
+			if err != nil {
+				return fieldValidationErrorWithRules(vr, label, "格式校验规则配置错误")
+			}
+			if !compiled.MatchString(text) {
+				return fieldValidationErrorWithRules(vr, label, "格式不正确")
 			}
 		}
 	}
-	if n, err := toFloat(v); err == nil {
-		if min, err := toFloat(vr["min"]); err == nil && n < min {
-			return fmt.Errorf("%w：%s 不能小于 %v", ErrValidateFailed, f.Label, min)
-		}
-		if max, err := toFloat(vr["max"]); err == nil && n > max {
-			return fmt.Errorf("%w：%s 不能大于 %v", ErrValidateFailed, f.Label, max)
+	return nil
+}
+
+func fieldValidationError(label, message string) error {
+	return fmt.Errorf("%w：表单内容<%s>%s", ErrValidateFailed, label, message)
+}
+
+func fieldValidationErrorWithRules(rules map[string]any, label, message string) error {
+	if tip := customValidationTip(rules); tip != "" {
+		return fmt.Errorf("%w：%s", ErrValidateFailed, tip)
+	}
+	return fieldValidationError(label, message)
+}
+
+func customValidationTip(rules map[string]any) string {
+	if !ruleBool(rules, "custom_tip", "customTip") {
+		return ""
+	}
+	tip, _ := ruleString(rules, "custom_tip_text", "customTipText")
+	return tip
+}
+
+func scalarText(v any) (string, bool) {
+	switch v.(type) {
+	case string, []byte, bool, int, int64, float32, float64:
+		return toStr(v), true
+	default:
+		return "", false
+	}
+}
+
+func ruleBool(rules map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if value, ok := rules[key]; ok {
+			if boolean, ok := value.(bool); ok {
+				return boolean
+			}
 		}
 	}
-	return nil
+	return false
+}
+
+func ruleString(rules map[string]any, keys ...string) (string, bool) {
+	for _, key := range keys {
+		if value, ok := rules[key]; ok {
+			if text, ok := value.(string); ok {
+				return strings.TrimSpace(text), true
+			}
+		}
+	}
+	return "", false
+}
+
+func ruleInt(rules map[string]any, keys ...string) (int, bool) {
+	for _, key := range keys {
+		if value, ok := rules[key]; ok {
+			if number, err := toInt(value); err == nil {
+				return number, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func ruleFloat(rules map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		if value, ok := rules[key]; ok {
+			if number, err := toFloat(value); err == nil && !math.IsNaN(number) && !math.IsInf(number, 0) {
+				return number, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func formatValidationNumber(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func invalidTextFormatMessage(rules map[string]any, text string) string {
+	format, _ := ruleString(rules, "format", "type")
+	if format == "" && ruleBool(rules, "mobile_format") {
+		format = "phone"
+	}
+	switch strings.ToLower(format) {
+	case "email":
+		if !isValidEmailAddress(text) {
+			return "邮箱格式不正确"
+		}
+	case "mobile", "phone", "telephone":
+		if !regexp.MustCompile(`^1[3-9]\d{9}$`).MatchString(text) {
+			return "手机号格式不正确"
+		}
+	}
+	return ""
+}
+
+func isValidEmailAddress(raw string) bool {
+	if len(raw) == 0 || len(raw) > 254 {
+		return false
+	}
+	at := strings.LastIndexByte(raw, '@')
+	if at <= 0 || at == len(raw)-1 {
+		return false
+	}
+	local, domain := raw[:at], raw[at+1:]
+	if len(local) > 64 || !isValidEmailLocalPart(local) {
+		return false
+	}
+	return isValidEmailDomain(domain)
+}
+
+func isValidEmailLocalPart(local string) bool {
+	if len(local) == 0 || len(local) > 64 {
+		return false
+	}
+	if local[0] == '"' {
+		return isValidQuotedEmailLocalPart(local)
+	}
+	for index := 0; index < len(local); index++ {
+		char := local[index]
+		if char == '.' {
+			if index == 0 || index == len(local)-1 || local[index-1] == '.' {
+				return false
+			}
+			continue
+		}
+		if !isEmailAtomChar(char) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidQuotedEmailLocalPart(local string) bool {
+	if len(local) < 2 || local[len(local)-1] != '"' {
+		return false
+	}
+	for index := 1; index < len(local)-1; index++ {
+		char := local[index]
+		if char == '\\' {
+			index++
+			if index >= len(local)-1 {
+				return false
+			}
+			escaped := local[index]
+			if escaped < 0x21 || escaped > 0x7e {
+				return false
+			}
+			continue
+		}
+		if char == '"' || char < 0x21 || char > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidEmailDomain(domain string) bool {
+	if len(domain) == 0 || len(domain) > 252 {
+		return false
+	}
+	if domain[0] == '[' && domain[len(domain)-1] == ']' {
+		return isValidEmailAddressLiteral(domain[1 : len(domain)-1])
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for index, label := range labels {
+		if !isValidEmailDomainLabel(label, index == len(labels)-1) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidEmailDomainLabel(label string, final bool) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	for index := 0; index < len(label); index++ {
+		char := label[index]
+		if index == 0 {
+			if final {
+				if !isASCIILetter(char) {
+					return false
+				}
+			} else if !isASCIIAlphanumeric(char) {
+				return false
+			}
+			continue
+		}
+		if !isASCIIAlphanumeric(char) && char != '-' {
+			return false
+		}
+	}
+	return isASCIIAlphanumeric(label[len(label)-1])
+}
+
+func isValidEmailAddressLiteral(inner string) bool {
+	if inner == "" {
+		return false
+	}
+	if len(inner) > 5 && strings.EqualFold(inner[:5], "IPv6:") {
+		ip := net.ParseIP(inner[5:])
+		return ip != nil && ip.To4() == nil
+	}
+	ip := net.ParseIP(inner)
+	return ip != nil && ip.To4() != nil
+}
+
+func isEmailAtomChar(char byte) bool {
+	if isASCIIAlphanumeric(char) {
+		return true
+	}
+	switch char {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '/', '=', '?', '^', '_', '`', '{', '|', '}', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIILetter(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
+}
+
+func isASCIIAlphanumeric(char byte) bool {
+	return isASCIILetter(char) || (char >= '0' && char <= '9')
+}
+
+func isValidDateVariant(v any) bool {
+	if t, ok := v.(time.Time); ok {
+		return !t.IsZero()
+	}
+	return isValidDateValue(toStr(v))
+}
+
+func isValidDateTimeVariant(v any) bool {
+	if t, ok := v.(time.Time); ok {
+		return !t.IsZero()
+	}
+	return isValidDateTimeValue(toStr(v))
+}
+
+func isValidDateTimeRangeVariant(v any) bool {
+	start, end, ok := normalizeTimeRange(v)
+	if !ok {
+		return false
+	}
+	startTime, startOK := parseComparableDateTime(start)
+	endTime, endOK := parseComparableDateTime(end)
+	return startOK && endOK && !endTime.Before(startTime)
+}
+
+func normalizeTimeRange(v any) (any, any, bool) {
+	values, ok := toAnySlice(v)
+	if !ok || len(values) != 2 {
+		return nil, nil, false
+	}
+	start, startOK := normalizeDateTimeValue(values[0])
+	end, endOK := normalizeDateTimeValue(values[1])
+	if !startOK || !endOK {
+		return nil, nil, false
+	}
+	return start, end, true
+}
+
+func normalizeDateTimeValue(v any) (any, bool) {
+	if t, ok := v.(time.Time); ok {
+		return t, !t.IsZero()
+	}
+	text := strings.TrimSpace(toStr(v))
+	return text, isValidDateTimeValue(text)
+}
+
+func toAnySlice(v any) ([]any, bool) {
+	switch values := v.(type) {
+	case []any:
+		return values, true
+	case []string:
+		out := make([]any, len(values))
+		for index := range values {
+			out[index] = values[index]
+		}
+		return out, true
+	case []time.Time:
+		out := make([]any, len(values))
+		for index := range values {
+			out[index] = values[index]
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func parseComparableDateTime(v any) (time.Time, bool) {
+	if t, ok := v.(time.Time); ok {
+		return t, !t.IsZero()
+	}
+	value := strings.TrimSpace(toStr(v))
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04",
+	} {
+		if t, err := time.Parse(layout, value); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isValidTimeVariant(v any) bool {
+	if t, ok := v.(time.Time); ok {
+		return !t.IsZero()
+	}
+	return isValidTimeValue(toStr(v))
+}
+
+func isValidDateValue(raw string) bool {
+	_, err := time.Parse("2006-01-02", strings.TrimSpace(raw))
+	return err == nil
+}
+
+func isValidDateTimeValue(raw string) bool {
+	value := strings.TrimSpace(raw)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04",
+	} {
+		if _, err := time.Parse(layout, value); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidTimeValue(raw string) bool {
+	value := strings.TrimSpace(raw)
+	for _, layout := range []string{"15:04:05", "15:04"} {
+		if _, err := time.Parse(layout, value); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // convertForInsert 按字段类型把入参转为物理列值（location/lookup 多列）。
@@ -738,10 +1182,44 @@ func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
 			return nil, fmt.Errorf("%s：%s 必须是数字", f.Label, toStr(v))
 		}
 		out[f.Field] = n
+	case "date":
+		if t, ok := v.(time.Time); ok {
+			out[f.Field] = t.Format("2006-01-02")
+		} else {
+			out[f.Field] = strings.TrimSpace(toStr(v))
+		}
+	case "datetime":
+		if t, ok := v.(time.Time); ok {
+			out[f.Field] = t
+		} else {
+			out[f.Field] = strings.TrimSpace(toStr(v))
+		}
+	case "time":
+		if t, ok := v.(time.Time); ok {
+			out[f.Field] = t.Format("15:04:05")
+		} else {
+			out[f.Field] = strings.TrimSpace(toStr(v))
+		}
+	case "datetimerange":
+		start, end, ok := normalizeTimeRange(v)
+		if !ok {
+			return nil, fmt.Errorf("%s：日期时间范围必须是两个合法的开始/结束时间", f.Label)
+		}
+		if !isValidDateTimeRangeVariant(v) {
+			return nil, fmt.Errorf("%s：结束时间不能早于开始时间", f.Label)
+		}
+		out[f.Field+"_start"] = start
+		out[f.Field+"_end"] = end
 	case "checkbox":
 		arr, err := toStrSlice(v)
 		if err != nil {
 			return nil, fmt.Errorf("%s：值必须是数组", f.Label)
+		}
+		out[f.Field] = arr
+	case "cascader":
+		arr, err := toStrSlice(v)
+		if err != nil || len(arr) != 2 {
+			return nil, fmt.Errorf("%s：值必须是两级选项数组", f.Label)
 		}
 		out[f.Field] = arr
 	case "member", "department":
@@ -763,6 +1241,16 @@ func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
 			arr, err := toStrSlice(v)
 			if err != nil {
 				return nil, fmt.Errorf("%s：值必须是数组", f.Label)
+			}
+			out[f.Field] = arr
+		} else {
+			out[f.Field] = toStr(v)
+		}
+	case "dataSource":
+		if multi {
+			arr, err := toStrSlice(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s：值必须是数据源 ID 数组", f.Label)
 			}
 			out[f.Field] = arr
 		} else {
@@ -800,6 +1288,54 @@ func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
 		out[f.Field] = toStr(v)
 	default:
 		out[f.Field] = toStr(v)
+	}
+	return out, nil
+}
+
+func emptyColumnValues(f *model.EntityField) (map[string]any, error) {
+	out := make(map[string]any, 2)
+	multi := propsBool(f.PropsJSON, "multiple")
+	switch f.Type {
+	case "number", "date", "datetime", "time":
+		out[f.Field] = nil
+	case "datetimerange":
+		out[f.Field+"_start"] = nil
+		out[f.Field+"_end"] = nil
+	case "switch":
+		out[f.Field] = false
+	case "location":
+		out[f.Field+"_lng"] = nil
+		out[f.Field+"_lat"] = nil
+	case "checkbox":
+		out[f.Field] = []string{}
+	case "cascader":
+		out[f.Field] = []string{}
+	case "member", "department":
+		if multi {
+			out[f.Field] = []int64{}
+		} else {
+			out[f.Field] = int64(0)
+		}
+	case "region":
+		if multi {
+			out[f.Field] = []string{}
+		} else {
+			out[f.Field] = ""
+		}
+	case "dataSource":
+		if multi {
+			out[f.Field] = []string{}
+		} else {
+			out[f.Field] = ""
+		}
+	case "attachment":
+		out[f.Field] = []int64{}
+	case "lookup":
+		out[f.Field+"_id"] = int64(0)
+	case "masterDetail":
+		return nil, ErrMasterDetailChild
+	default:
+		out[f.Field] = ""
 	}
 	return out, nil
 }

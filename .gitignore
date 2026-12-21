@@ -16,3 +16,6 @@
 
 # logs
 *.log
+
+# local temp
+/tmp/

@@ -7,6 +7,7 @@ import (
 
 	"modelorg-api/internal/pkg/response"
 	"modelorg-api/internal/service/entity"
+	"modelorg-api/internal/service/system"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -16,9 +17,12 @@ import (
 func entityErr(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, entity.ErrEntityNotFound),
-		errors.Is(err, entity.ErrRecordNotFound):
+		errors.Is(err, entity.ErrRecordNotFound),
+		errors.Is(err, entity.ErrLayoutNotFound):
 		response.Error(c, 404, err.Error())
 	case errors.Is(err, entity.ErrNoPermission):
+		response.Error(c, 403, err.Error())
+	case errors.Is(err, system.ErrRuntimeForbidden):
 		response.Error(c, 403, err.Error())
 	default:
 		response.Error(c, 400, err.Error())
@@ -95,6 +99,23 @@ func parseStatusQuery(raw string) (int, error) {
 func EntityDetail(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		detail, err := entity.GetEntity(db, pathID(c))
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		response.OK(c, detail)
+	}
+}
+
+// EntityRuntimeDetail 应用端读取已发布实体表单元数据；普通用户需拥有实体菜单或绑定该实体的流程菜单。
+func EntityRuntimeDetail(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntitySchemaAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -206,7 +227,12 @@ func FieldDisable(db *gorm.DB) gin.HandlerFunc {
 func EntityDataList(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
-		detail, err := entity.GetEntity(db, pathID(c))
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntityAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -233,7 +259,12 @@ func EntityDataList(db *gorm.DB) gin.HandlerFunc {
 func EntityDataCreate(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
-		detail, err := entity.GetEntity(db, pathID(c))
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntityAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -257,7 +288,12 @@ func EntityDataCreate(db *gorm.DB) gin.HandlerFunc {
 func EntityDataGet(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
-		detail, err := entity.GetEntity(db, pathID(c))
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntityAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -275,7 +311,12 @@ func EntityDataGet(db *gorm.DB) gin.HandlerFunc {
 func EntityDataUpdate(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
-		detail, err := entity.GetEntity(db, pathID(c))
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntityAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -300,7 +341,12 @@ func EntityDataUpdate(db *gorm.DB) gin.HandlerFunc {
 func EntityDataDelete(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
-		detail, err := entity.GetEntity(db, pathID(c))
+		entityID := pathID(c)
+		if err := system.CheckRuntimeEntityAccess(db, systemActor(c), entityID); err != nil {
+			entityErr(c, err)
+			return
+		}
+		detail, err := entity.GetEntity(db, entityID)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -311,4 +357,44 @@ func EntityDataDelete(db *gorm.DB) gin.HandlerFunc {
 		}
 		response.OK(c, gin.H{"status": "deleted"})
 	}
+}
+
+// RegisterEntityAdminRoutes 注册管理端实体设计、字段、布局与发布路由（期望已挂载超管中间件）。
+func RegisterEntityAdminRoutes(admin *gin.RouterGroup, db, ddlDB *gorm.DB) {
+	admin.POST("", EntityCreate(db))
+	admin.GET("", EntityList(db))
+	admin.GET("/:id", EntityDetail(db))
+	admin.PUT("/:id", EntityUpdate(db))
+	admin.POST("/:id/publish", EntityPublish(db, ddlDB))
+	admin.POST("/:id/offline", EntityOffline(db))
+
+	admin.POST("/:id/fields", FieldAdd(db, ddlDB))
+	admin.PUT("/fields/:fieldId", FieldUpdate(db, ddlDB))
+	admin.POST("/fields/:fieldId/disable", FieldDisable(db))
+	admin.GET("/:id/layouts/:layoutType", EntityLayoutGet(db))
+	admin.PUT("/:id/layouts/:layoutType", EntityLayoutSave(db))
+}
+
+// RegisterEntityLegacyAdminRoutes 保留旧实体配置路由作为超管兼容别名。
+func RegisterEntityLegacyAdminRoutes(legacy *gin.RouterGroup, db, ddlDB *gorm.DB) {
+	legacy.POST("/entity", EntityCreate(db))
+	legacy.GET("/entity", EntityList(db))
+	legacy.PUT("/entity/:id", EntityUpdate(db))
+	legacy.POST("/entity/:id/publish", EntityPublish(db, ddlDB))
+	legacy.POST("/entity/:id/offline", EntityOffline(db))
+	legacy.POST("/entity/:id/fields", FieldAdd(db, ddlDB))
+	legacy.PUT("/entity/fields/:fieldId", FieldUpdate(db, ddlDB))
+	legacy.POST("/entity/fields/:fieldId/disable", FieldDisable(db))
+	legacy.PUT("/entity/:id/layouts/:layoutType", EntityLayoutSave(db))
+}
+
+// RegisterEntityAppRoutes 注册应用端实体元数据、布局与记录运行路由。
+func RegisterEntityAppRoutes(authed *gin.RouterGroup, db *gorm.DB) {
+	authed.GET("/entity/:id", EntityRuntimeDetail(db))
+	authed.GET("/entity/:id/layouts/:layoutType", EntityRuntimeLayoutGet(db))
+	authed.GET("/entity/:id/data", EntityDataList(db))
+	authed.POST("/entity/:id/data", EntityDataCreate(db))
+	authed.GET("/entity/:id/data/:dataId", EntityDataGet(db))
+	authed.PUT("/entity/:id/data/:dataId", EntityDataUpdate(db))
+	authed.DELETE("/entity/:id/data/:dataId", EntityDataDelete(db))
 }

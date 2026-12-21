@@ -8,6 +8,7 @@ type Dept struct {
 	ParentID   int64     `gorm:"index;default:0" json:"parent_id"`
 	Sort       int       `gorm:"default:0" json:"sort"`
 	Status     int       `gorm:"default:1" json:"status"`
+	LeaderUID  int64     `gorm:"column:leader_uid;not null;default:0" json:"leader_uid"`
 	CreateTime time.Time `gorm:"autoCreateTime" json:"create_time"`
 	UpdateTime time.Time `gorm:"autoUpdateTime" json:"update_time"`
 }
