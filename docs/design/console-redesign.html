@@ -1,0 +1,1587 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ModelOrg Console · 设计提案</title>
+  <style>
+    :root {
+      --primary: #ff684a;
+      --primary-hover: #ee5539;
+      --primary-soft: #fff2ed;
+      --primary-soft-2: #ffe6dc;
+      --ink: #181c25;
+      --ink-2: #4e5867;
+      --ink-3: #8f99a7;
+      --ink-4: #b6bec9;
+      --line: #e3e7ed;
+      --line-soft: #eef1f4;
+      --surface: #ffffff;
+      --surface-2: #f7f8fa;
+      --canvas: #f3f5f8;
+      --navy: #18212d;
+      --rail: #b6d9ff;
+      --blue: #0c6cff;
+      --blue-soft: #edf5ff;
+      --green: #08794d;
+      --green-soft: #edf8f1;
+      --amber: #a65a00;
+      --amber-soft: #fff6e7;
+      --red: #bd2f28;
+      --red-soft: #fff0ee;
+      --violet: #6845d4;
+      --violet-soft: #f2eeff;
+      --shadow-sm: 0 1px 2px rgba(24, 28, 37, 0.05);
+      --shadow-md: 0 10px 30px rgba(24, 28, 37, 0.12);
+      --font: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0f1722; }
+    body { font-family: var(--font); color: var(--ink); -webkit-font-smoothing: antialiased; }
+    button, input { font: inherit; }
+    .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .icon.sm { width: 15px; height: 15px; }
+    .icon.xs { width: 13px; height: 13px; }
+
+    .artboard {
+      display: none;
+      width: 1600px;
+      height: 900px;
+      overflow: hidden;
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%) scale(var(--fit-scale, 1));
+      transform-origin: center center;
+      background: var(--surface);
+    }
+    .artboard.active { display: flex; flex-direction: column; }
+
+    .topbar {
+      height: 52px;
+      flex: none;
+      display: flex;
+      align-items: center;
+      border-bottom: 1px solid var(--line);
+      background: #fff;
+      position: relative;
+      z-index: 10;
+    }
+    .brand-zone { width: 272px; height: 100%; display: flex; align-items: center; padding-left: 18px; }
+    .brand-copy { display: grid; gap: 1px; line-height: 1.1; }
+    .brand-copy strong { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand-copy span { font-size: 10px; color: var(--ink-3); letter-spacing: 1px; text-transform: uppercase; }
+    .admin-brand .brand-zone { width: 272px; }
+    .admin-brand .brand-copy strong { font-size: 14px; }
+    .topbar-center { height: 100%; display: flex; align-items: center; gap: 6px; }
+    .nav-section-label { font-size: 13px; font-weight: 600; padding-left: 42px; }
+    .env-pill { margin-left: 10px; padding: 2px 7px; border: 1px solid #dce4ff; color: #4662c9; background: #f5f7ff; border-radius: 10px; font-size: 10px; }
+    .topbar-spacer { flex: 1; }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; padding-right: 18px; }
+    .global-search {
+      width: 318px;
+      height: 32px;
+      border: 1px solid #dce1e7;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 10px;
+      color: var(--ink-3);
+      background: #fafbfc;
+      font-size: 12px;
+    }
+    .global-search span { flex: 1; }
+    .kbd { font-size: 10px; padding: 1px 5px; border: 1px solid #d8dde4; border-radius: 3px; background: #fff; color: var(--ink-3); }
+    .icon-btn { width: 32px; height: 32px; border: 1px solid transparent; border-radius: 5px; display: grid; place-items: center; background: transparent; color: var(--ink-2); }
+    .icon-btn:hover { background: var(--surface-2); }
+    .top-user { height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 8px; font-size: 12px; color: var(--ink-2); }
+    .avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--primary-soft); color: var(--primary); display: grid; place-items: center; font-size: 11px; font-weight: 700; }
+    .top-link { border: 0; background: transparent; color: var(--ink-2); display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 6px 8px; }
+
+    .app-shell { flex: 1; min-height: 0; display: flex; }
+    .rail { width: 70px; flex: none; background: var(--rail); display: flex; flex-direction: column; padding: 8px 4px; gap: 3px; }
+    .rail-item { height: 55px; border-radius: 7px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: #24394d; font-size: 9.5px; }
+    .rail-item span { white-space: nowrap; }
+    .rail-item.active { background: #fff; color: var(--primary); box-shadow: var(--shadow-sm); font-weight: 600; }
+    .rail-item .badge-dot { position: relative; }
+    .rail-item .badge-dot::after { content: ""; position: absolute; width: 6px; height: 6px; border-radius: 50%; background: #ed5146; right: -5px; top: -2px; border: 1px solid var(--rail); }
+    .rail-spacer { flex: 1; }
+    .side-nav { width: 210px; flex: none; background: #fff; border-right: 1px solid var(--line); padding: 14px 10px; display: flex; flex-direction: column; }
+    .side-title { font-size: 14px; font-weight: 700; padding: 0 8px 10px; }
+    .side-search { height: 30px; border: 1px solid #dfe3e8; border-radius: 4px; display: flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--ink-3); font-size: 11px; margin-bottom: 12px; background: #fafbfc; }
+    .side-group { font-size: 10px; color: var(--ink-3); padding: 11px 8px 5px; letter-spacing: 0.4px; }
+    .side-item { height: 34px; border-radius: 4px; display: flex; align-items: center; gap: 9px; padding: 0 9px; color: #35404f; font-size: 12px; }
+    .side-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .side-count { margin-left: auto; font-size: 10px; color: var(--ink-3); }
+    .side-item.active .side-count { color: var(--primary); }
+    .side-footer { margin-top: auto; border-top: 1px solid var(--line-soft); padding: 10px 8px 0; display: flex; align-items: center; justify-content: space-between; color: var(--ink-3); font-size: 11px; }
+
+    .workspace { flex: 1; min-width: 0; background: var(--canvas); overflow: hidden; padding: 18px 22px 20px; }
+    .page-head { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 14px; }
+    .page-head h1 { margin: 0; font-size: 21px; line-height: 1.2; letter-spacing: -0.3px; }
+    .page-sub { margin-top: 5px; font-size: 11px; color: var(--ink-3); }
+    .head-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .btn { height: 32px; border-radius: 4px; border: 1px solid #d0d5dc; background: #fff; color: var(--ink-2); padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .btn.soft { background: var(--primary-soft); border-color: #ffd8cc; color: var(--primary); }
+    .btn.ghost { border-color: transparent; background: transparent; }
+    .btn.sm { height: 28px; padding: 0 9px; font-size: 11px; }
+    .panel { background: #fff; border: 1px solid var(--line); border-radius: 7px; box-shadow: var(--shadow-sm); }
+    .panel-head { height: 44px; display: flex; align-items: center; padding: 0 14px; border-bottom: 1px solid var(--line-soft); }
+    .panel-title { font-size: 13px; font-weight: 700; }
+    .panel-sub { font-size: 11px; color: var(--ink-3); margin-left: 8px; }
+    .panel-link { margin-left: auto; color: var(--blue); font-size: 11px; }
+    .tag { display: inline-flex; align-items: center; height: 21px; padding: 0 7px; border-radius: 10px; font-size: 10px; font-weight: 500; white-space: nowrap; }
+    .tag.coral { color: var(--primary); background: var(--primary-soft); }
+    .tag.blue { color: #2261c7; background: var(--blue-soft); }
+    .tag.green { color: var(--green); background: var(--green-soft); }
+    .tag.amber { color: var(--amber); background: var(--amber-soft); }
+    .tag.red { color: var(--red); background: var(--red-soft); }
+    .tag.violet { color: var(--violet); background: var(--violet-soft); }
+    .tag.grey { color: var(--ink-2); background: #f0f2f5; }
+    .micro { font-size: 10px; color: var(--ink-3); }
+    .link { color: #1768d5; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .dot.green { background: #17a36a; }
+    .dot.amber { background: #e38d13; }
+    .dot.red { background: #d94b43; }
+    .dot.grey { background: #a9b1bd; }
+    .progress { height: 4px; background: #edf0f4; border-radius: 4px; overflow: hidden; }
+    .progress > i { display: block; height: 100%; background: var(--primary); border-radius: 4px; }
+
+    .management-body { flex: 1; min-height: 0; display: flex; }
+    .management-nav { width: 226px; flex: none; background: #fff; border-right: 1px solid var(--line); padding: 16px 10px; }
+    .management-group { font-size: 10px; color: var(--ink-3); padding: 8px 10px 6px; letter-spacing: 0.5px; }
+    .management-group:not(:first-child) { margin-top: 14px; }
+    .management-item { height: 36px; display: flex; align-items: center; gap: 9px; padding: 0 10px; border-radius: 4px; color: #334052; font-size: 12px; }
+    .management-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .management-main { flex: 1; min-width: 0; background: #fff; overflow: hidden; }
+    .admin-head { min-height: 66px; display: flex; align-items: center; padding: 14px 22px 10px; gap: 12px; }
+    .admin-head h1 { margin: 0; font-size: 21px; }
+    .admin-head p { margin: 0; font-size: 11px; color: var(--ink-3); border-left: 1px solid var(--line); padding-left: 12px; }
+    .admin-body { padding: 0 22px 20px; }
+
+    .data-table { width: 100%; border-collapse: collapse; }
+    .data-table th { height: 36px; background: #fafbfc; color: var(--ink-2); font-size: 10px; font-weight: 600; text-align: left; padding: 0 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    .data-table td { height: 50px; padding: 0 12px; border-bottom: 1px solid var(--line-soft); font-size: 11px; color: #2e3948; white-space: nowrap; }
+    .data-table tr.selected td { background: var(--primary-soft); }
+    .data-table tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--primary); }
+    .cell-main { font-weight: 600; color: var(--ink); }
+    .cell-sub { font-size: 10px; color: var(--ink-3); margin-top: 2px; }
+    .row-actions { color: var(--blue); font-size: 11px; }
+    .row-actions span + span { margin-left: 8px; }
+    .avatar-row { display: flex; align-items: center; gap: 7px; }
+    .avatar.xs { width: 23px; height: 23px; font-size: 9px; flex: none; }
+    .pagination { height: 44px; display: flex; align-items: center; justify-content: flex-end; gap: 5px; padding: 0 12px; color: var(--ink-2); font-size: 11px; }
+    .page-btn { min-width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 4px; display: grid; place-items: center; background: #fff; color: var(--ink-2); font-size: 10px; }
+    .page-btn.active { color: var(--primary); border-color: #ffc2b1; background: var(--primary-soft); }
+
+    .form-control { height: 32px; border: 1px solid #d7dce3; border-radius: 4px; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: #fff; color: var(--ink-2); font-size: 11px; }
+    .form-control.focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(255, 104, 74, 0.12); }
+    .form-label { display: block; font-size: 10px; color: var(--ink-2); margin-bottom: 6px; }
+    .required { color: var(--primary); margin-right: 3px; }
+    .switch { width: 30px; height: 17px; border-radius: 10px; background: var(--primary); padding: 2px; }
+    .switch::after { content: ""; display: block; width: 13px; height: 13px; border-radius: 50%; background: #fff; margin-left: 13px; }
+    .switch.off { background: #c7cdd5; }
+    .switch.off::after { margin-left: 0; }
+
+    .workbench .workspace { background: #f4f6f8; }
+    .welcome-line { display: flex; align-items: flex-end; gap: 10px; }
+    .welcome-line h1 { font-size: 22px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+    .kpi-card { height: 84px; padding: 14px 15px; display: flex; align-items: center; gap: 12px; }
+    .kpi-icon { width: 38px; height: 38px; border-radius: 6px; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary); }
+    .kpi-icon.blue { background: var(--blue-soft); color: #3474d1; }
+    .kpi-icon.green { background: var(--green-soft); color: var(--green); }
+    .kpi-icon.amber { background: var(--amber-soft); color: var(--amber); }
+    .kpi-value { font-size: 23px; line-height: 1; font-weight: 760; letter-spacing: -0.7px; }
+    .kpi-label { margin-top: 5px; font-size: 11px; color: var(--ink-2); }
+    .kpi-foot { margin-left: auto; align-self: flex-end; font-size: 10px; color: var(--ink-3); }
+    .workbench-grid { display: grid; grid-template-columns: 1.32fr 0.92fr; gap: 14px; margin-bottom: 14px; }
+    .workbench-main-panel { height: 352px; overflow: hidden; }
+    .tabs-inline { display: flex; align-items: center; gap: 18px; height: 44px; padding: 0 14px; border-bottom: 1px solid var(--line-soft); }
+    .tab { font-size: 12px; color: var(--ink-2); position: relative; height: 44px; display: flex; align-items: center; }
+    .tab.active { color: var(--primary); font-weight: 600; }
+    .tab.active::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--primary); }
+    .tab-count { margin-left: 4px; padding: 0 5px; border-radius: 8px; background: #eff1f4; color: var(--ink-3); font-size: 9px; line-height: 16px; }
+    .task-list { padding: 0 14px; }
+    .task-row { height: 61px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line-soft); }
+    .task-row:last-child { border-bottom: 0; }
+    .task-type { width: 34px; height: 34px; border-radius: 6px; display: grid; place-items: center; flex: none; }
+    .task-type.coral { color: var(--primary); background: var(--primary-soft); }
+    .task-type.blue { color: #2d70d0; background: var(--blue-soft); }
+    .task-type.green { color: var(--green); background: var(--green-soft); }
+    .task-type.violet { color: var(--violet); background: var(--violet-soft); }
+    .task-copy { min-width: 0; flex: 1; }
+    .task-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .task-meta { margin-top: 4px; display: flex; gap: 10px; color: var(--ink-3); font-size: 10px; }
+    .task-time { width: 62px; text-align: right; color: var(--ink-3); font-size: 10px; }
+    .workbench-side-panel { height: 352px; overflow: hidden; }
+    .chart-area { padding: 10px 16px 7px; border-bottom: 1px solid var(--line-soft); }
+    .chart-head { display: flex; align-items: center; margin-bottom: 10px; }
+    .chart-total { margin-left: auto; font-size: 10px; color: var(--ink-3); }
+    .bar-chart { height: 76px; display: flex; align-items: flex-end; justify-content: space-around; border-bottom: 1px solid var(--line); padding: 0 10px; }
+    .bar-col { width: 32px; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 5px; }
+    .bar-stack { width: 15px; border-radius: 3px 3px 0 0; background: var(--primary); position: relative; }
+    .bar-stack::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 32%; border-radius: 0 0 0 0; background: #ffb19f; }
+    .bar-labels { display: flex; justify-content: space-around; padding: 5px 10px 0; color: var(--ink-3); font-size: 9px; }
+    .flow-summary { padding: 4px 15px 0; }
+    .flow-summary-row { height: 36px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid var(--line-soft); font-size: 11px; }
+    .flow-summary-row:last-child { border-bottom: 0; }
+    .flow-summary-name { width: 90px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .flow-summary .progress { flex: 1; }
+    .flow-summary-percent { width: 30px; text-align: right; color: var(--ink-3); font-size: 10px; }
+    .quick-panel { height: 151px; padding: 0 14px 14px; }
+    .quick-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; height: 93px; }
+    .quick-card { height: 93px; border: 1px solid var(--line); border-radius: 6px; background: #fff; display: flex; align-items: center; gap: 10px; padding: 0 12px; }
+    .quick-card:hover { border-color: #ffc5b5; }
+    .quick-icon { width: 36px; height: 36px; border-radius: 7px; display: grid; place-items: center; flex: none; }
+    .quick-name { font-size: 12px; font-weight: 600; }
+    .quick-sub { margin-top: 4px; font-size: 10px; color: var(--ink-3); }
+    .quick-arrow { margin-left: auto; color: var(--ink-4); }
+
+    .records .workspace { background: #fff; padding: 16px 20px 18px; }
+    .breadcrumb { display: flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: 10px; margin-bottom: 8px; }
+    .records .page-head { align-items: center; margin-bottom: 12px; }
+    .record-title-wrap { display: flex; align-items: center; gap: 9px; }
+    .entity-icon { width: 34px; height: 34px; border-radius: 6px; display: grid; place-items: center; background: var(--blue-soft); color: #3171d0; }
+    .filter-strip { height: 50px; border: 1px solid var(--line); border-radius: 6px 6px 0 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: #fff; }
+    .filter-search { width: 230px; }
+    .filter-chip { height: 28px; padding: 0 10px; display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 4px; color: var(--ink-2); font-size: 11px; background: #fff; }
+    .filter-chip.active { border-color: #ffc6b7; background: var(--primary-soft); color: var(--primary); }
+    .records-layout { display: grid; grid-template-columns: minmax(0, 1fr) 382px; gap: 12px; }
+    .records-table-panel { border: 1px solid var(--line); border-top: 0; border-radius: 0 0 6px 6px; overflow: hidden; background: #fff; height: 688px; }
+    .state-tabs { height: 43px; display: flex; align-items: center; padding: 0 12px; gap: 20px; border-bottom: 1px solid var(--line); }
+    .table-toolbar { height: 44px; display: flex; align-items: center; padding: 0 12px; color: var(--ink-3); font-size: 10px; gap: 12px; }
+    .table-toolbar .right { margin-left: auto; display: flex; gap: 6px; }
+    .record-drawer { height: 688px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: 0 8px 26px rgba(24,28,37,.08); display: flex; flex-direction: column; }
+    .drawer-head { height: 50px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; padding: 0 14px; }
+    .drawer-head strong { font-size: 13px; }
+    .drawer-body { flex: 1; overflow: hidden; padding: 11px 14px 8px; }
+    .record-profile { height: 64px; display: flex; align-items: center; gap: 11px; padding-bottom: 9px; border-bottom: 1px solid var(--line-soft); }
+    .profile-logo { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 8px; background: var(--green-soft); color: var(--green); font-size: 14px; font-weight: 700; }
+    .drawer-section { margin-top: 10px; }
+    .drawer-section-title { font-size: 11px; font-weight: 700; margin-bottom: 9px; }
+    .property-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px 12px; }
+    .property-label { font-size: 9px; color: var(--ink-3); margin-bottom: 3px; }
+    .property-value { font-size: 11px; color: #2a3442; }
+    .timeline { position: relative; padding-left: 17px; }
+    .timeline::before { content: ""; position: absolute; left: 4px; top: 6px; bottom: 9px; width: 1px; background: #e2e6eb; }
+    .timeline-item { position: relative; margin-bottom: 8px; }
+    .timeline-item::before { content: ""; position: absolute; left: -17px; top: 4px; width: 9px; height: 9px; border-radius: 50%; background: #fff; border: 2px solid var(--primary); }
+    .timeline-item.blue::before { border-color: #6b9de5; }
+    .timeline-title { font-size: 11px; color: #2f3947; }
+    .timeline-meta { margin-top: 2px; font-size: 9px; color: var(--ink-3); }
+    .drawer-foot { height: 56px; border-top: 1px solid var(--line-soft); padding: 0 14px; display: flex; align-items: center; gap: 8px; }
+    .related-row { height: 38px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line-soft); font-size: 10px; }
+
+    .designer-topbar { height: 60px; flex: none; border-bottom: 1px solid var(--line); background: #fff; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 18px; }
+    .designer-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .back-btn { width: 30px; height: 30px; border: 1px solid var(--line); border-radius: 5px; display: grid; place-items: center; color: var(--ink-2); background: #fff; }
+    .designer-logo { width: 34px; height: 34px; border-radius: 7px; background: var(--primary-soft); color: var(--primary); display: grid; place-items: center; }
+    .designer-title { font-size: 14px; font-weight: 700; }
+    .designer-meta { font-size: 10px; color: var(--ink-3); margin-top: 3px; display: flex; align-items: center; gap: 6px; }
+    .designer-steps { display: flex; height: 100%; align-items: center; gap: 28px; }
+    .designer-step { height: 100%; display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--ink-2); position: relative; }
+    .designer-step.active { color: var(--primary); font-weight: 600; }
+    .designer-step.active::after { content: ""; position: absolute; height: 2px; left: 0; right: 0; bottom: 0; background: var(--primary); }
+    .step-index { width: 22px; height: 22px; border-radius: 50%; border: 1px solid #cdd3db; display: grid; place-items: center; font-size: 9px; font-weight: 600; }
+    .designer-step.active .step-index { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .designer-step.done .step-index { color: var(--green); border-color: #a9d9c3; background: var(--green-soft); }
+    .designer-actions { justify-self: end; display: flex; align-items: center; gap: 8px; }
+    .designer-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 236px minmax(0, 1fr) 324px; background: #f5f7f9; }
+    .palette-panel { background: #fff; border-right: 1px solid var(--line); padding: 14px 12px; overflow: hidden; }
+    .designer-search { height: 30px; border: 1px solid var(--line); border-radius: 4px; display: flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--ink-3); font-size: 11px; background: #fafbfc; margin-bottom: 14px; }
+    .palette-title { font-size: 10px; color: var(--ink-3); font-weight: 600; letter-spacing: .3px; margin: 14px 4px 7px; }
+    .palette-item { height: 39px; border: 1px solid var(--line-soft); border-radius: 5px; display: flex; align-items: center; gap: 9px; padding: 0 9px; margin-bottom: 6px; font-size: 11px; background: #fff; }
+    .palette-item:hover { border-color: #ffc5b4; background: var(--primary-soft); }
+    .palette-icon { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 4px; background: #f2f4f7; color: var(--ink-2); }
+    .palette-item .drag { margin-left: auto; color: var(--ink-4); }
+    .flow-canvas-wrap { position: relative; overflow: hidden; background-color: #f8f9fb; background-image: radial-gradient(#d6dbe2 1px, transparent 1px); background-size: 18px 18px; }
+    .canvas-toolbar { position: absolute; z-index: 4; left: 14px; top: 14px; display: flex; gap: 6px; }
+    .canvas-chip { height: 28px; border: 1px solid var(--line); border-radius: 4px; padding: 0 8px; display: flex; align-items: center; gap: 5px; background: rgba(255,255,255,.94); color: var(--ink-2); font-size: 10px; box-shadow: var(--shadow-sm); }
+    .flow-board { position: absolute; width: 780px; height: 780px; left: 50%; top: 54px; transform: translateX(-50%); }
+    .flow-edges { position: absolute; inset: 0; width: 780px; height: 780px; pointer-events: none; }
+    .flow-edges path { fill: none; stroke: #9ca8b7; stroke-width: 1.5; }
+    .flow-edges .active-edge { stroke: var(--primary); stroke-width: 2; }
+    .flow-node { position: absolute; width: 242px; height: 72px; border: 1px solid #d6dbe2; border-radius: 7px; background: #fff; box-shadow: 0 3px 10px rgba(24,28,37,.06); display: flex; align-items: center; gap: 10px; padding: 0 12px; z-index: 2; }
+    .flow-node.active { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(255,104,74,.13), 0 5px 16px rgba(24,28,37,.10); }
+    .node-icon { width: 34px; height: 34px; border-radius: 7px; display: grid; place-items: center; flex: none; }
+    .node-icon.start { background: var(--green-soft); color: var(--green); }
+    .node-icon.approval { background: var(--primary-soft); color: var(--primary); }
+    .node-icon.finance { background: var(--blue-soft); color: #2e71d1; }
+    .node-icon.leader { background: var(--violet-soft); color: var(--violet); }
+    .node-icon.end { background: #eff1f4; color: var(--ink-2); }
+    .node-kicker { font-size: 9px; color: var(--ink-3); margin-bottom: 2px; }
+    .node-title { font-size: 12px; font-weight: 650; }
+    .node-sub { font-size: 9px; color: var(--ink-3); margin-top: 2px; }
+    .node-plus { position: absolute; width: 20px; height: 20px; border-radius: 50%; border: 1px solid #ffb8a5; display: grid; place-items: center; color: var(--primary); background: #fff; left: 50%; bottom: -11px; transform: translateX(-50%); z-index: 3; }
+    .condition-node { position: absolute; left: 323px; top: 278px; width: 134px; height: 90px; border: 1px solid #f1a993; border-radius: 12px; background: #fff9f6; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; box-shadow: 0 4px 14px rgba(255,104,74,.10); }
+    .condition-node strong { font-size: 11px; color: #a43f29; }
+    .condition-node span { font-size: 9px; color: #b36e5f; }
+    .branch-label { position: absolute; z-index: 3; background: #fff; border: 1px solid var(--line); border-radius: 9px; padding: 2px 7px; font-size: 9px; color: var(--ink-2); }
+    .inspector-panel { background: #fff; border-left: 1px solid var(--line); overflow: hidden; padding: 0 14px 16px; }
+    .inspector-head { height: 54px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid var(--line-soft); margin: 0 -14px 14px; padding: 0 14px; }
+    .inspector-icon { width: 32px; height: 32px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); display: grid; place-items: center; }
+    .inspector-name { font-size: 12px; font-weight: 700; }
+    .inspector-type { font-size: 9px; color: var(--ink-3); margin-top: 2px; }
+    .inspector-section { padding: 13px 0; border-bottom: 1px solid var(--line-soft); }
+    .inspector-section:last-child { border-bottom: 0; }
+    .section-title { display: flex; align-items: center; margin-bottom: 11px; font-size: 11px; font-weight: 700; }
+    .section-title .right { margin-left: auto; color: var(--ink-3); font-weight: 400; font-size: 9px; }
+    .radio-row { display: flex; gap: 8px; margin-bottom: 8px; }
+    .radio-card { height: 30px; border: 1px solid var(--line); border-radius: 4px; padding: 0 8px; display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--ink-2); flex: 1; }
+    .radio-card.active { border-color: #ffc2b1; background: var(--primary-soft); color: var(--primary); }
+    .radio-dot { width: 10px; height: 10px; border: 1px solid #bfc6cf; border-radius: 50%; }
+    .radio-card.active .radio-dot { border: 3px solid var(--primary); }
+    .assignee-box { height: 34px; border: 1px solid var(--line); border-radius: 4px; display: flex; align-items: center; gap: 7px; padding: 0 8px; font-size: 10px; color: var(--ink-2); }
+    .permission-mini { width: 100%; border-collapse: collapse; font-size: 9px; }
+    .permission-mini th { text-align: left; color: var(--ink-3); font-weight: 500; padding-bottom: 6px; }
+    .permission-mini td { height: 27px; border-top: 1px solid var(--line-soft); color: var(--ink-2); }
+    .perm-code { width: 19px; height: 19px; border-radius: 4px; display: inline-grid; place-items: center; font-size: 8px; font-weight: 700; }
+    .perm-code.r { color: #5e6a7a; background: #eef1f5; }
+    .perm-code.e { color: var(--green); background: var(--green-soft); }
+    .perm-code.h { color: var(--ink-3); background: #f4f5f7; }
+
+    .entity-page .management-main { background: #f5f6f8; }
+    .entity-page .admin-head { background: #fff; }
+    .builder-layout { height: 774px; display: grid; grid-template-columns: 202px minmax(0, 1fr) 302px; gap: 12px; padding: 12px 16px 16px; }
+    .builder-panel { background: #fff; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; box-shadow: var(--shadow-sm); }
+    .builder-panel-head { height: 41px; padding: 0 12px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; font-size: 11px; font-weight: 700; }
+    .builder-panel-head .micro { margin-left: auto; font-weight: 400; }
+    .field-palette { padding: 10px; overflow: hidden; }
+    .field-palette-group { font-size: 9px; color: var(--ink-3); margin: 11px 3px 6px; letter-spacing: .4px; }
+    .field-palette-group:first-child { margin-top: 0; }
+    .field-palette-item { height: 35px; border: 1px solid var(--line-soft); border-radius: 4px; display: flex; align-items: center; gap: 8px; padding: 0 8px; margin-bottom: 5px; font-size: 10px; color: var(--ink-2); }
+    .field-palette-item.active { border-color: #ffc1af; color: var(--primary); background: var(--primary-soft); }
+    .builder-center { display: flex; flex-direction: column; background: #fff; }
+    .builder-tabs { height: 43px; border-bottom: 1px solid var(--line); display: flex; align-items: center; padding: 0 12px; gap: 18px; }
+    .builder-tabs .tab { height: 43px; }
+    .builder-tabs-right { margin-left: auto; display: flex; gap: 6px; }
+    .preview-area { flex: 1; background: #eef1f4; padding: 18px 22px; overflow: hidden; display: flex; justify-content: center; }
+    .form-paper { width: 640px; height: 100%; background: #fff; border: 1px solid #dfe3e8; border-radius: 5px; box-shadow: 0 8px 22px rgba(24,28,37,.08); overflow: hidden; }
+    .form-paper-head { height: 64px; padding: 13px 20px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; }
+    .form-paper-title { font-size: 14px; font-weight: 700; }
+    .form-paper-sub { font-size: 9px; color: var(--ink-3); margin-top: 3px; }
+    .form-section { padding: 15px 20px 0; }
+    .form-section-head { height: 30px; display: flex; align-items: center; gap: 7px; border-left: 3px solid var(--primary); padding-left: 8px; font-size: 11px; font-weight: 700; margin-bottom: 10px; }
+    .form-section-head span { font-size: 9px; color: var(--ink-3); font-weight: 400; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
+    .form-field { min-height: 51px; }
+    .form-field.full { grid-column: 1 / -1; }
+    .form-field.selected { position: relative; margin: -5px; padding: 5px; border: 1px solid var(--primary); border-radius: 4px; background: #fff9f6; }
+    .form-field.selected::after { content: "表单字段"; position: absolute; right: 4px; top: -8px; padding: 0 4px; height: 15px; line-height: 15px; background: var(--primary); color: #fff; font-size: 8px; border-radius: 2px; }
+    .fake-input { height: 31px; border: 1px solid #d8dde4; border-radius: 4px; padding: 0 8px; display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--ink-2); }
+    .fake-input.placeholder { color: var(--ink-4); }
+    .date-value { margin-left: auto; color: var(--ink-3); }
+    .subtable { border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+    .subtable-head, .subtable-row { display: grid; grid-template-columns: 1.2fr .7fr 1fr .7fr; align-items: center; padding: 0 8px; height: 27px; font-size: 9px; }
+    .subtable-head { background: #f8f9fb; color: var(--ink-3); border-bottom: 1px solid var(--line); }
+    .subtable-row { border-bottom: 1px solid var(--line-soft); color: var(--ink-2); }
+    .prop-body { padding: 10px 12px; overflow: hidden; }
+    .prop-tabs { height: 33px; display: flex; gap: 16px; border-bottom: 1px solid var(--line-soft); margin-bottom: 9px; }
+    .prop-tab { font-size: 10px; color: var(--ink-3); height: 33px; display: flex; align-items: center; }
+    .prop-tab.active { color: var(--primary); font-weight: 600; border-bottom: 2px solid var(--primary); }
+    .prop-group { margin-bottom: 10px; }
+    .prop-group-title { font-size: 10px; font-weight: 700; margin-bottom: 7px; }
+    .prop-row { margin-bottom: 8px; }
+    .prop-row.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .mini-check-row { display: flex; align-items: center; gap: 7px; height: 27px; font-size: 10px; color: var(--ink-2); }
+    .mini-check { width: 14px; height: 14px; border: 1px solid #c7ced7; border-radius: 3px; display: grid; place-items: center; color: transparent; }
+    .mini-check.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+    .governance .management-main { background: #f5f6f8; }
+    .governance .admin-head { background: #fff; }
+    .gov-content { padding: 14px 18px 18px; }
+    .gov-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    .gov-stat { height: 72px; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; display: flex; align-items: center; gap: 10px; }
+    .gov-stat-icon { width: 32px; height: 32px; border-radius: 6px; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary); }
+    .gov-stat-value { font-size: 18px; font-weight: 750; line-height: 1; }
+    .gov-stat-label { font-size: 9px; color: var(--ink-3); margin-top: 5px; }
+    .gov-grid { height: 676px; display: grid; grid-template-columns: 392px 1fr; gap: 12px; }
+    .roles-panel, .permission-panel { background: #fff; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; box-shadow: var(--shadow-sm); }
+    .roles-toolbar { height: 52px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--line-soft); }
+    .roles-search { flex: 1; }
+    .role-row { height: 72px; display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--line-soft); position: relative; }
+    .role-row.active { background: var(--primary-soft); }
+    .role-row.active::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--primary); }
+    .role-icon { width: 34px; height: 34px; border-radius: 7px; display: grid; place-items: center; background: var(--blue-soft); color: #3474d1; flex: none; }
+    .role-icon.coral { background: var(--primary-soft); color: var(--primary); }
+    .role-icon.green { background: var(--green-soft); color: var(--green); }
+    .role-icon.violet { background: var(--violet-soft); color: var(--violet); }
+    .role-name { font-size: 12px; font-weight: 650; }
+    .role-code { font-size: 9px; color: var(--ink-3); margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .role-stat { margin-left: auto; text-align: right; }
+    .role-stat strong { display: block; font-size: 11px; }
+    .role-stat span { font-size: 9px; color: var(--ink-3); }
+    .permission-head { height: 58px; border-bottom: 1px solid var(--line-soft); padding: 0 16px; display: flex; align-items: center; gap: 11px; }
+    .permission-title { font-size: 14px; font-weight: 700; }
+    .permission-meta { font-size: 10px; color: var(--ink-3); margin-top: 2px; }
+    .permission-tabs { height: 43px; display: flex; align-items: center; gap: 22px; padding: 0 16px; border-bottom: 1px solid var(--line-soft); }
+    .permission-tabs .tab { height: 43px; font-size: 11px; }
+    .permission-content { padding: 13px 16px 0; height: 504px; overflow: hidden; display: grid; grid-template-columns: 1.06fr .94fr; gap: 16px; }
+    .perm-box { border: 1px solid var(--line-soft); border-radius: 5px; overflow: hidden; }
+    .perm-box-head { height: 38px; padding: 0 11px; display: flex; align-items: center; background: #fafbfc; border-bottom: 1px solid var(--line-soft); font-size: 10px; font-weight: 650; }
+    .perm-group-title { height: 34px; padding: 0 11px; display: flex; align-items: center; gap: 7px; background: #f8f9fb; font-size: 10px; font-weight: 650; border-bottom: 1px solid var(--line-soft); }
+    .perm-line { height: 35px; padding: 0 11px 0 29px; display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--ink-2); border-bottom: 1px solid var(--line-soft); }
+    .perm-line .micro { margin-left: auto; }
+    .scope-card { padding: 8px 9px; border-bottom: 1px solid var(--line-soft); }
+    .scope-option { height: 32px; border: 1px solid var(--line); border-radius: 4px; display: flex; align-items: center; gap: 8px; padding: 0 8px; margin-bottom: 5px; font-size: 10px; color: var(--ink-2); }
+    .scope-option.active { border-color: #ffc1b0; background: var(--primary-soft); color: var(--primary); }
+    .permission-foot { height: 70px; border-top: 1px solid var(--line); margin-top: 0; padding: 0 16px; display: flex; align-items: center; gap: 8px; background: #fff; }
+    .permission-foot .note { font-size: 10px; color: var(--ink-3); margin-right: auto; }
+
+    .guide { background: #f6f3ec; color: #17202b; }
+    .guide-head { height: 88px; flex: none; display: flex; align-items: center; padding: 0 44px; border-bottom: 1px solid #dcd8cf; }
+    .guide-brand { display: flex; align-items: center; }
+    .guide-kicker { font-size: 10px; letter-spacing: 1.6px; text-transform: uppercase; color: #7a7e7f; }
+    .guide-head h1 { margin: 3px 0 0; font-size: 21px; letter-spacing: -0.4px; }
+    .guide-version { margin-left: auto; text-align: right; color: #6d7378; font-size: 10px; line-height: 1.6; }
+    .guide-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 420px 1fr; gap: 28px; padding: 28px 44px 26px; }
+    .guide-left { display: flex; flex-direction: column; }
+    .guide-statement { font-size: 34px; line-height: 1.28; font-weight: 780; letter-spacing: -1.2px; margin: 0 0 12px; }
+    .guide-statement em { font-style: normal; color: var(--primary); }
+    .guide-desc { font-size: 12px; line-height: 1.8; color: #656d74; max-width: 370px; margin: 0 0 20px; }
+    .guide-label { font-size: 9px; letter-spacing: 1.3px; color: #868b8d; font-weight: 700; margin-bottom: 9px; }
+    .palette-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 19px; }
+    .swatch { height: 68px; border-radius: 4px; overflow: hidden; border: 1px solid rgba(24,28,37,.09); background: #fff; }
+    .swatch-color { height: 42px; }
+    .swatch-copy { padding: 5px 6px 0; font-size: 8px; line-height: 1.3; color: #586168; }
+    .swatch-copy strong { display: block; color: #202831; font-size: 9px; }
+    .type-specimen { display: grid; grid-template-columns: 88px 1fr; gap: 12px; align-items: baseline; border-top: 1px solid #dcd8cf; padding: 9px 0; }
+    .type-size { font-size: 9px; color: #858a8c; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .guide-principles { margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid #dcd8cf; padding-top: 14px; gap: 16px; }
+    .principle strong { display: block; font-size: 11px; margin-bottom: 4px; }
+    .principle span { font-size: 9px; line-height: 1.55; color: #72797e; }
+    .guide-right { min-width: 0; display: grid; grid-template-rows: 1fr 176px; gap: 14px; }
+    .guide-components { display: grid; grid-template-columns: 1.04fr .96fr; gap: 14px; min-height: 0; }
+    .spec-card { background: #fff; border: 1px solid #ddd9d0; border-radius: 6px; padding: 16px; overflow: hidden; box-shadow: 0 6px 20px rgba(31,37,41,.05); }
+    .spec-card-title { display: flex; align-items: center; margin-bottom: 13px; font-size: 11px; font-weight: 700; }
+    .spec-card-title span { margin-left: auto; font-size: 8px; color: #9aa0a3; font-weight: 400; letter-spacing: .7px; }
+    .button-specimen { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .tag-specimen { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 18px; }
+    .control-specimen { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-bottom: 13px; }
+    .sample-panel { border: 1px solid var(--line); border-radius: 5px; overflow: hidden; margin-bottom: 12px; }
+    .sample-panel-head { height: 33px; background: #fafbfc; border-bottom: 1px solid var(--line); padding: 0 10px; display: flex; align-items: center; font-size: 9px; font-weight: 650; }
+    .sample-row { height: 37px; padding: 0 10px; display: grid; grid-template-columns: 1.2fr .8fr .55fr; align-items: center; border-bottom: 1px solid var(--line-soft); font-size: 9px; }
+    .sample-row:last-child { border-bottom: 0; }
+    .sample-node { height: 54px; border: 1px solid var(--primary); border-radius: 6px; background: #fffaf8; box-shadow: 0 0 0 3px rgba(255,104,74,.10); display: flex; align-items: center; gap: 8px; padding: 0 10px; margin-bottom: 10px; }
+    .mini-nav { height: 116px; display: grid; grid-template-columns: 33px 86px 1fr; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+    .mini-rail { background: var(--rail); display: flex; flex-direction: column; align-items: center; gap: 7px; padding-top: 7px; }
+    .mini-rail i { width: 23px; height: 23px; border-radius: 5px; background: rgba(255,255,255,.35); }
+    .mini-rail i.active { background: #fff; border: 1px solid #ffd0c3; }
+    .mini-side { border-right: 1px solid var(--line); padding: 8px 6px; display: flex; flex-direction: column; gap: 5px; }
+    .mini-side i { height: 18px; border-radius: 3px; background: #f1f3f6; }
+    .mini-side i.active { background: var(--primary-soft); }
+    .mini-workspace { background: var(--canvas); padding: 9px; }
+    .mini-kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 6px; }
+    .mini-kpis i { height: 29px; border-radius: 4px; background: #fff; border: 1px solid var(--line); }
+    .mini-table { height: 48px; border-radius: 4px; background: #fff; border: 1px solid var(--line); }
+    .guide-bottom { background: var(--navy); border-radius: 7px; color: #fff; display: grid; grid-template-columns: 1.2fr .8fr .8fr 1.05fr; gap: 0; overflow: hidden; }
+    .guide-bottom-cell { padding: 20px 18px; border-right: 1px solid rgba(255,255,255,.1); }
+    .guide-bottom-cell:last-child { border-right: 0; }
+    .guide-bottom-cell small { display: block; color: #a9b5c5; font-size: 8px; letter-spacing: 1px; text-transform: uppercase; margin-bottom: 9px; }
+    .guide-bottom-cell strong { display: block; font-size: 17px; letter-spacing: -.3px; margin-bottom: 5px; }
+    .guide-bottom-cell span { font-size: 9px; line-height: 1.55; color: #c2ccd8; }
+    .density-demo { display: flex; align-items: flex-end; gap: 5px; height: 34px; margin-top: 8px; }
+    .density-demo i { display: block; width: 10px; background: var(--primary); border-radius: 2px 2px 0 0; }
+
+    .overview { background: #f3f0e9; }
+    .overview-head { height: 92px; flex: none; display: flex; align-items: center; padding: 0 38px; border-bottom: 1px solid #d8d4ca; }
+    .overview-brand { display: flex; align-items: center; }
+    .overview-kicker { font-size: 9px; color: #737a7e; letter-spacing: 1.5px; text-transform: uppercase; }
+    .overview-head h1 { margin: 4px 0 0; font-size: 21px; letter-spacing: -0.4px; }
+    .overview-note { margin-left: auto; text-align: right; color: #697176; font-size: 10px; line-height: 1.6; }
+    .overview-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(2, 1fr); gap: 16px 18px; padding: 24px 38px 28px; }
+    .overview-card { min-width: 0; background: #fff; border: 1px solid #d9d5cc; border-radius: 7px; padding: 10px; box-shadow: 0 7px 22px rgba(24,28,37,.07); display: flex; flex-direction: column; color: inherit; text-decoration: none; cursor: pointer; transition: border-color .15s ease, transform .15s ease; }
+    .overview-card:hover { border-color: var(--primary); transform: translateY(-2px); }
+    .overview-card img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border: 1px solid var(--line); border-radius: 4px; }
+    .overview-caption { display: flex; align-items: center; gap: 8px; padding: 9px 2px 1px; }
+    .overview-index { width: 23px; height: 23px; border-radius: 50%; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary); font-size: 9px; font-weight: 700; }
+    .overview-title { font-size: 11px; font-weight: 700; }
+    .overview-desc { margin-left: auto; color: #8b9295; font-size: 9px; }
+  </style>
+</head>
+<body>
+  <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.7L16.5 9"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-flow" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="12" r="2"/><path d="M6 7v10M8 7c6 0 4 5 8 5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3 20a6 6 0 0 1 12 0M14.5 14.5a4.5 4.5 0 0 1 6.5 4"/></symbol>
+    <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 21a7 7 0 0 1 14 0"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+    <symbol id="i-log" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.6L4 9"/><path d="M4 4v5h5M12 8v5l3 2"/></symbol>
+    <symbol id="i-building" viewBox="0 0 24 24"><path d="M4 21V5l8-3v19M12 8h8v13M8 8h1M8 12h1M8 16h1M16 12h1M16 16h1M2 21h20"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.8-1L20 12M4 12l2.1 5a7 7 0 0 0 11.8-1"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></symbol>
+    <symbol id="i-form" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m14 5 5 5M4 20l4.5-1 11-11a2 2 0 0 0-3-3l-11 11z"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h12l3 3v15H4V4a1 1 0 0 1 1-1Z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 13v6H5V6h6"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.8 9a2.5 2.5 0 1 1 4 2c-1.2.8-1.8 1.4-1.8 2.5M12 17h.01"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20.1l1.1-1.1"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="10" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M6 9c6 0 4 3 10 3"/></symbol>
+    <symbol id="i-message" viewBox="0 0 24 24"><path d="M4 5h16v12H8l-4 3z"/><path d="M8 9h8M8 13h5"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 7h16v13H4zM3 3h18v4H3zM9 11h6"/></symbol>
+  </svg>
+
+  <main>
+    <section class="artboard overview" data-screen="overview">
+      <header class="overview-head">
+        <div class="overview-brand">
+          <div><div class="overview-kicker">ModelOrg Console · Design Proposal</div><h1>后台整体视觉升级 · 六屏总览</h1></div>
+        </div>
+        <div class="overview-note">点击任一画面进入查看<br>基于现有 V3 风格 · 1600 × 900</div>
+      </header>
+      <div class="overview-grid">
+        <a class="overview-card" href="?screen=workbench"><img src="png/01-workbench.png?v=3" alt="工作台"><div class="overview-caption"><span class="overview-index">01</span><span class="overview-title">协同工作台</span><span class="overview-desc">大模块、子模块与常用应用</span></div></a>
+        <a class="overview-card" href="?screen=records"><img src="png/02-records.png?v=3" alt="业务数据"><div class="overview-caption"><span class="overview-index">02</span><span class="overview-title">业务数据与详情</span><span class="overview-desc">列表、筛选与详情面板</span></div></a>
+        <a class="overview-card" href="?screen=flow"><img src="png/03-flow-designer.png?v=2" alt="流程编排"><div class="overview-caption"><span class="overview-index">03</span><span class="overview-title">流程编排设计器</span><span class="overview-desc">节点画布与属性检查器</span></div></a>
+        <a class="overview-card" href="?screen=entity"><img src="png/04-entity-designer.png?v=2" alt="实体建模"><div class="overview-caption"><span class="overview-index">04</span><span class="overview-title">实体建模设计器</span><span class="overview-desc">字段、表单布局与权限</span></div></a>
+        <a class="overview-card" href="?screen=governance"><img src="png/05-role-governance.png?v=2" alt="权限治理"><div class="overview-caption"><span class="overview-index">05</span><span class="overview-title">角色与权限治理</span><span class="overview-desc">菜单、数据范围与操作边界</span></div></a>
+        <a class="overview-card" href="?screen=guide"><img src="png/06-design-system.png?v=3" alt="设计规范"><div class="overview-caption"><span class="overview-index">06</span><span class="overview-title">设计语言规范</span><span class="overview-desc">色彩、字号、组件与布局规则</span></div></a>
+      </div>
+    </section>
+    <section class="artboard workbench" data-screen="workbench">
+      <header class="topbar">
+        <div class="brand-zone">
+          <span class="brand-copy"><strong>南模生物</strong><span>ModelOrg Workspace</span></span>
+        </div>
+        <div class="topbar-center">
+          <span class="nav-section-label">工作空间</span>
+          <span class="env-pill">业务协同</span>
+        </div>
+        <div class="topbar-spacer"></div>
+        <div class="topbar-actions">
+          <div class="global-search">
+            <svg class="icon sm"><use href="#i-search"/></svg>
+            <span>搜索菜单、流程与记录</span>
+            <span class="kbd">⌘ K</span>
+          </div>
+          <button class="icon-btn"><svg class="icon"><use href="#i-bell"/></svg></button>
+          <button class="icon-btn"><svg class="icon"><use href="#i-help"/></svg></button>
+          <div class="top-user">
+            <span class="avatar">林</span>
+            <span>林予安</span>
+            <svg class="icon xs"><use href="#i-chevron"/></svg>
+          </div>
+        </div>
+      </header>
+      <div class="app-shell">
+        <nav class="rail">
+          <div class="rail-item active"><svg class="icon"><use href="#i-home"/></svg><span>工作空间</span></div>
+          <div class="rail-item"><svg class="icon"><use href="#i-database"/></svg><span>业务数据</span></div>
+          <div class="rail-item"><svg class="icon"><use href="#i-flow"/></svg><span>业务流程</span></div>
+          <div class="rail-spacer"></div>
+          <div class="rail-item"><svg class="icon"><use href="#i-settings"/></svg><span>管理端</span></div>
+        </nav>
+        <aside class="side-nav">
+          <div class="side-title">工作空间</div>
+          <div class="side-search"><svg class="icon xs"><use href="#i-search"/></svg><span>筛选子菜单</span></div>
+          <div class="side-item active"><svg class="icon sm"><use href="#i-home"/></svg><span>工作台</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-check"/></svg><span>待办</span><span class="side-count">12</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-message"/></svg><span>消息</span><span class="side-count">4</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-users"/></svg><span>通讯录</span></div>
+          <div class="side-group">常用应用</div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-folder"/></svg><span>供应商档案</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-flow"/></svg><span>采购申请</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-form"/></svg><span>合同评审</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-building"/></svg><span>用章申请</span></div>
+          <div class="side-footer"><span>v2.6 · 已同步</span><svg class="icon xs"><use href="#i-chevron"/></svg></div>
+        </aside>
+        <main class="workspace">
+          <div class="page-head">
+            <div>
+              <div class="welcome-line"><h1>下午好，林予安</h1></div>
+              <div class="page-sub">12 月 21 日，周二 · 今天有 12 项工作等待处理</div>
+            </div>
+            <div class="head-actions">
+              <button class="btn"><svg class="icon sm"><use href="#i-refresh"/></svg>刷新</button>
+              <button class="btn primary"><svg class="icon sm"><use href="#i-plus"/></svg>发起申请</button>
+            </div>
+          </div>
+          <div class="kpi-grid">
+            <div class="panel kpi-card">
+              <span class="kpi-icon"><svg class="icon"><use href="#i-check"/></svg></span>
+              <div><div class="kpi-value">12</div><div class="kpi-label">待我审批</div></div>
+              <span class="kpi-foot">今日新增 2</span>
+            </div>
+            <div class="panel kpi-card">
+              <span class="kpi-icon blue"><svg class="icon"><use href="#i-flow"/></svg></span>
+              <div><div class="kpi-value">8</div><div class="kpi-label">我发起的流程</div></div>
+              <span class="kpi-foot">3 项进行中</span>
+            </div>
+            <div class="panel kpi-card">
+              <span class="kpi-icon amber"><svg class="icon"><use href="#i-history"/></svg></span>
+              <div><div class="kpi-value">2</div><div class="kpi-label">被退回</div></div>
+              <span class="kpi-foot">需重新提交</span>
+            </div>
+            <div class="panel kpi-card">
+              <span class="kpi-icon green"><svg class="icon"><use href="#i-archive"/></svg></span>
+              <div><div class="kpi-value">27</div><div class="kpi-label">本周已完成</div></div>
+              <span class="kpi-foot">较上周 +18%</span>
+            </div>
+          </div>
+          <div class="workbench-grid">
+            <section class="panel workbench-main-panel">
+              <div class="tabs-inline">
+                <span class="tab active">待我审批 <i class="tab-count">12</i></span>
+                <span class="tab">我发起的 <i class="tab-count">8</i></span>
+                <span class="tab">抄送我的 <i class="tab-count">6</i></span>
+                <span class="panel-link">查看全部</span>
+              </div>
+              <div class="task-list">
+                <div class="task-row">
+                  <span class="task-type coral"><svg class="icon"><use href="#i-form"/></svg></span>
+                  <div class="task-copy">
+                    <div class="task-title">小鼠品系委托繁育申请 · C57BL/6J-APOE</div>
+                    <div class="task-meta"><span>周知远</span><span>研发一部</span><span>直属上级审批</span></div>
+                  </div>
+                  <span class="tag coral">紧急</span>
+                  <span class="task-time">15 分钟前</span>
+                  <button class="btn soft sm">处理</button>
+                </div>
+                <div class="task-row">
+                  <span class="task-type blue"><svg class="icon"><use href="#i-folder"/></svg></span>
+                  <div class="task-copy">
+                    <div class="task-title">抗体定制采购申请 · 单克隆抗体筛选服务</div>
+                    <div class="task-meta"><span>许清和</span><span>采购部</span><span>财务复核</span></div>
+                  </div>
+                  <span class="tag blue">采购</span>
+                  <span class="task-time">42 分钟前</span>
+                  <button class="btn sm">处理</button>
+                </div>
+                <div class="task-row">
+                  <span class="task-type green"><svg class="icon"><use href="#i-building"/></svg></span>
+                  <div class="task-copy">
+                    <div class="task-title">动物房临时准入申请 · 屏障环境 B2-03</div>
+                    <div class="task-meta"><span>沈星遥</span><span>设施运营部</span><span>部门负责人审批</span></div>
+                  </div>
+                  <span class="tag green">设施</span>
+                  <span class="task-time">1 小时前</span>
+                  <button class="btn sm">处理</button>
+                </div>
+                <div class="task-row">
+                  <span class="task-type violet"><svg class="icon"><use href="#i-database"/></svg></span>
+                  <div class="task-copy">
+                    <div class="task-title">CRISPR 服务合同评审 · 基因敲除小鼠模型</div>
+                    <div class="task-meta"><span>梁舒然</span><span>项目管理部</span><span>法务会签</span></div>
+                  </div>
+                  <span class="tag violet">合同</span>
+                  <span class="task-time">昨天 17:48</span>
+                  <button class="btn sm">处理</button>
+                </div>
+                <div class="task-row">
+                  <span class="task-type coral"><svg class="icon"><use href="#i-form"/></svg></span>
+                  <div class="task-copy">
+                    <div class="task-title">2026 Q1 试剂耗材采购计划</div>
+                    <div class="task-meta"><span>顾明澈</span><span>供应链中心</span><span>总经理审批</span></div>
+                  </div>
+                  <span class="tag amber">高额</span>
+                  <span class="task-time">昨天 16:20</span>
+                  <button class="btn sm">处理</button>
+                </div>
+              </div>
+            </section>
+            <section class="panel workbench-side-panel">
+              <div class="panel-head"><span class="panel-title">流程概览</span><span class="panel-link">本周</span></div>
+              <div class="chart-area">
+                <div class="chart-head"><span class="panel-title" style="font-size:11px">已处理 27 项</span><span class="chart-total">平均处理时长 6.4h</span></div>
+                <div class="bar-chart">
+                  <div class="bar-col"><div class="bar-stack" style="height:46px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:68px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:52px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:84px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:63px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:94px"></div></div>
+                  <div class="bar-col"><div class="bar-stack" style="height:25px; background:#ffb6a4"></div></div>
+                </div>
+                <div class="bar-labels"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+              </div>
+              <div class="flow-summary">
+                <div class="flow-summary-row"><span class="flow-summary-name">采购申请审批</span><span class="tag blue">进行中</span><div class="progress"><i style="width:62%"></i></div><span class="flow-summary-percent">62%</span></div>
+                <div class="flow-summary-row"><span class="flow-summary-name">合同评审</span><span class="tag violet">会签中</span><div class="progress"><i style="width:40%;background:#7d62dd"></i></div><span class="flow-summary-percent">40%</span></div>
+                <div class="flow-summary-row"><span class="flow-summary-name">委托繁育申请</span><span class="tag green">已通过</span><div class="progress"><i style="width:100%;background:#18a16b"></i></div><span class="flow-summary-percent">100%</span></div>
+                <div class="flow-summary-row"><span class="flow-summary-name">用章申请</span><span class="tag red">已退回</span><div class="progress"><i style="width:35%;background:#cf4b43"></i></div><span class="flow-summary-percent">35%</span></div>
+              </div>
+            </section>
+          </div>
+          <section class="panel quick-panel">
+            <div class="panel-head" style="height:44px;padding:0;border:0"><span class="panel-title">常用应用</span><span class="panel-sub">按最近使用排序</span><span class="panel-link">管理应用</span></div>
+            <div class="quick-grid">
+              <div class="quick-card">
+                <span class="quick-icon" style="background:var(--primary-soft);color:var(--primary)"><svg class="icon"><use href="#i-flow"/></svg></span>
+                <div><div class="quick-name">采购申请</div><div class="quick-sub">发起与跟踪采购流程</div></div>
+                <svg class="icon sm quick-arrow"><use href="#i-arrow"/></svg>
+              </div>
+              <div class="quick-card">
+                <span class="quick-icon" style="background:var(--blue-soft);color:#3474d1"><svg class="icon"><use href="#i-folder"/></svg></span>
+                <div><div class="quick-name">供应商档案</div><div class="quick-sub">1,284 条业务记录</div></div>
+                <svg class="icon sm quick-arrow"><use href="#i-arrow"/></svg>
+              </div>
+              <div class="quick-card">
+                <span class="quick-icon" style="background:var(--violet-soft);color:var(--violet)"><svg class="icon"><use href="#i-form"/></svg></span>
+                <div><div class="quick-name">合同评审</div><div class="quick-sub">法务与财务协同审批</div></div>
+                <svg class="icon sm quick-arrow"><use href="#i-arrow"/></svg>
+              </div>
+              <div class="quick-card">
+                <span class="quick-icon" style="background:var(--green-soft);color:var(--green)"><svg class="icon"><use href="#i-building"/></svg></span>
+                <div><div class="quick-name">用章申请</div><div class="quick-sub">证照与印章使用登记</div></div>
+                <svg class="icon sm quick-arrow"><use href="#i-arrow"/></svg>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </section>
+    <section class="artboard records" data-screen="records">
+      <header class="topbar">
+        <div class="brand-zone">
+          <span class="brand-copy"><strong>南模生物</strong><span>ModelOrg Workspace</span></span>
+        </div>
+        <div class="topbar-center">
+          <span class="nav-section-label">业务数据</span>
+          <span class="env-pill">实时数据</span>
+        </div>
+        <div class="topbar-spacer"></div>
+        <div class="topbar-actions">
+          <div class="global-search"><svg class="icon sm"><use href="#i-search"/></svg><span>搜索当前应用</span><span class="kbd">⌘ K</span></div>
+          <button class="icon-btn"><svg class="icon"><use href="#i-bell"/></svg></button>
+          <div class="top-user"><span class="avatar">林</span><span>林予安</span><svg class="icon xs"><use href="#i-chevron"/></svg></div>
+        </div>
+      </header>
+      <div class="app-shell">
+        <nav class="rail">
+          <div class="rail-item"><svg class="icon"><use href="#i-home"/></svg><span>工作空间</span></div>
+          <div class="rail-item active"><svg class="icon"><use href="#i-database"/></svg><span>业务数据</span></div>
+          <div class="rail-item"><svg class="icon"><use href="#i-flow"/></svg><span>业务流程</span></div>
+          <div class="rail-spacer"></div>
+          <div class="rail-item"><svg class="icon"><use href="#i-settings"/></svg><span>管理端</span></div>
+        </nav>
+        <aside class="side-nav">
+          <div class="side-title">业务数据</div>
+          <div class="side-search"><svg class="icon xs"><use href="#i-search"/></svg><span>筛选子菜单</span></div>
+          <div class="side-group">主数据</div>
+          <div class="side-item active"><svg class="icon sm"><use href="#i-folder"/></svg><span>供应商档案</span><span class="side-count">1284</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-database"/></svg><span>试剂库存</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-database"/></svg><span>实验动物批次</span></div>
+          <div class="side-group">保存的视图</div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-eye"/></svg><span>待审核供应商</span><span class="side-count">14</span></div>
+          <div class="side-item"><svg class="icon sm"><use href="#i-check"/></svg><span>战略合作供应商</span></div>
+          <div class="side-footer"><span>支持行内编辑</span><svg class="icon xs"><use href="#i-chevron"/></svg></div>
+        </aside>
+        <main class="workspace">
+          <div class="breadcrumb"><span>应用</span><svg class="icon xs"><use href="#i-chevron"/></svg><span>业务数据</span><svg class="icon xs"><use href="#i-chevron"/></svg><span>供应商档案</span></div>
+          <div class="page-head">
+            <div class="record-title-wrap">
+              <span class="entity-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
+              <div>
+                <div style="display:flex;align-items:center;gap:8px"><h1>供应商档案</h1><span class="tag green">运行中</span><span class="tag grey">业务实体</span></div>
+                <div class="page-sub">共 1,284 条记录 · 最近更新 2 分钟前 · 21 个业务字段</div>
+              </div>
+            </div>
+            <div class="head-actions">
+              <button class="btn"><svg class="icon sm"><use href="#i-upload"/></svg>导入</button>
+              <button class="btn"><svg class="icon sm"><use href="#i-download"/></svg>导出</button>
+              <button class="btn primary"><svg class="icon sm"><use href="#i-plus"/></svg>新建记录</button>
+            </div>
+          </div>
+          <div class="filter-strip">
+            <div class="form-control filter-search"><svg class="icon sm"><use href="#i-search"/></svg><span style="color:var(--ink-3)">搜索名称、编号或负责人</span></div>
+            <span class="filter-chip active">合作中</span>
+            <span class="filter-chip">华东区域</span>
+            <span class="filter-chip">A 级供应商</span>
+            <span class="filter-chip"><svg class="icon xs"><use href="#i-plus"/></svg>添加筛选</span>
+            <span style="margin-left:auto"></span>
+            <button class="btn ghost sm"><svg class="icon sm"><use href="#i-filter"/></svg>高级筛选</button>
+            <button class="btn ghost sm"><svg class="icon sm"><use href="#i-refresh"/></svg>刷新</button>
+            <button class="btn ghost sm"><svg class="icon sm"><use href="#i-settings"/></svg>自定义列</button>
+          </div>
+          <div class="records-layout">
+            <section class="records-table-panel">
+              <div class="state-tabs">
+                <span class="tab active">全部 <i class="tab-count">1284</i></span>
+                <span class="tab">合作中 <i class="tab-count">936</i></span>
+                <span class="tab">待审核 <i class="tab-count">14</i></span>
+                <span class="tab">已停用 <i class="tab-count">48</i></span>
+                <span class="panel-link">已选 1 条</span>
+              </div>
+              <div class="table-toolbar">
+                <span>按最近合作时间降序</span>
+                <span>·</span>
+                <span>点击单元格可直接修改</span>
+                <div class="right">
+                  <button class="btn sm"><svg class="icon xs"><use href="#i-edit"/></svg>批量修改</button>
+                  <button class="btn sm"><svg class="icon xs"><use href="#i-more"/></svg></button>
+                </div>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:40px"><span class="mini-check"></span></th>
+                    <th>供应商编号</th>
+                    <th>供应商名称</th>
+                    <th>品类</th>
+                    <th>负责人</th>
+                    <th>等级</th>
+                    <th>状态</th>
+                    <th>最近合作</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="selected">
+                    <td><span class="mini-check on">✓</span></td>
+                    <td><span class="link">SUP-000218</span></td>
+                    <td><div class="cell-main">华东实验动物中心</div><div class="cell-sub">上海 · 屏障级动物模型</div></td>
+                    <td><span class="tag blue">实验动物</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs">许</span><span>许清和</span></div></td>
+                    <td><span class="tag coral">A 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-20</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000214</span></td>
+                    <td><div class="cell-main">启明生物试剂</div><div class="cell-sub">江苏 · 分子生物学试剂</div></td>
+                    <td><span class="tag violet">试剂耗材</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--blue-soft);color:#3474d1">顾</span><span>顾明澈</span></div></td>
+                    <td><span class="tag coral">A 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-19</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000203</span></td>
+                    <td><div class="cell-main">瑞思抗体技术</div><div class="cell-sub">浙江 · 抗体定制服务</div></td>
+                    <td><span class="tag coral">技术服务</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--green-soft);color:var(--green)">梁</span><span>梁舒然</span></div></td>
+                    <td><span class="tag blue">B 级</span></td>
+                    <td><span class="tag amber">待审核</span></td>
+                    <td>2026-12-18</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000197</span></td>
+                    <td><div class="cell-main">博远基因检测</div><div class="cell-sub">上海 · 测序与基因分析</div></td>
+                    <td><span class="tag blue">检测服务</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--violet-soft);color:var(--violet)">周</span><span>周知远</span></div></td>
+                    <td><span class="tag blue">B 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-17</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000186</span></td>
+                    <td><div class="cell-main">澄明实验室设备</div><div class="cell-sub">江苏 · 仪器设备维保</div></td>
+                    <td><span class="tag grey">设备服务</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs">许</span><span>许清和</span></div></td>
+                    <td><span class="tag blue">B 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-15</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000174</span></td>
+                    <td><div class="cell-main">青禾冷链物流</div><div class="cell-sub">上海 · 生物样本冷链</div></td>
+                    <td><span class="tag green">物流服务</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--amber-soft);color:var(--amber)">沈</span><span>沈星遥</span></div></td>
+                    <td><span class="tag grey">C 级</span></td>
+                    <td><span class="tag red">已停用</span></td>
+                    <td>2026-11-28</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000166</span></td>
+                    <td><div class="cell-main">微澜细胞培养</div><div class="cell-sub">上海 · 细胞培养基</div></td>
+                    <td><span class="tag violet">试剂耗材</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--blue-soft);color:#3474d1">顾</span><span>顾明澈</span></div></td>
+                    <td><span class="tag coral">A 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-10</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                  <tr>
+                    <td><span class="mini-check"></span></td>
+                    <td><span class="link">SUP-000158</span></td>
+                    <td><div class="cell-main">衡准质量认证</div><div class="cell-sub">上海 · 体系与合规咨询</div></td>
+                    <td><span class="tag amber">专业服务</span></td>
+                    <td><div class="avatar-row"><span class="avatar xs" style="background:var(--violet-soft);color:var(--violet)">周</span><span>周知远</span></div></td>
+                    <td><span class="tag blue">B 级</span></td>
+                    <td><span class="tag green">合作中</span></td>
+                    <td>2026-12-08</td>
+                    <td><span class="row-actions"><span>查看</span><span>更多</span></span></td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="pagination">
+                <span>共 1,284 条</span>
+                <span style="flex:1"></span>
+                <span class="page-btn">‹</span><span class="page-btn active">1</span><span class="page-btn">2</span><span class="page-btn">3</span><span class="page-btn">…</span><span class="page-btn">161</span><span class="page-btn">›</span>
+                <span class="form-control" style="height:26px;padding:0 7px">20 条 / 页</span>
+              </div>
+            </section>
+            <aside class="record-drawer">
+              <div class="drawer-head">
+                <strong>供应商详情</strong>
+                <span class="micro" style="margin-left:8px">记录 #218</span>
+                <span class="panel-link" style="margin-left:auto">编辑</span>
+                <button class="icon-btn" style="width:28px;height:28px;margin-left:4px"><svg class="icon sm"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="drawer-body">
+                <div class="record-profile">
+                  <span class="profile-logo">华</span>
+                  <div>
+                    <div style="font-size:14px;font-weight:700">华东实验动物中心</div>
+                    <div class="micro" style="margin-top:4px">SUP-000218 · 创建于 2023-04-18</div>
+                  </div>
+                  <span class="tag green" style="margin-left:auto">合作中</span>
+                </div>
+                <div class="drawer-section">
+                  <div class="drawer-section-title">基础信息</div>
+                  <div class="property-grid">
+                    <div><div class="property-label">供应商等级</div><div class="property-value"><span class="tag coral">A 级战略供应商</span></div></div>
+                    <div><div class="property-label">品类</div><div class="property-value">实验动物 · 模型定制</div></div>
+                    <div><div class="property-label">区域</div><div class="property-value">华东 / 上海</div></div>
+                    <div><div class="property-label">负责人</div><div class="property-value">许清和 · 采购部</div></div>
+                    <div><div class="property-label">结算周期</div><div class="property-value">月结 30 天</div></div>
+                    <div><div class="property-label">合同状态</div><div class="property-value"><span class="tag green">有效至 2026-12-31</span></div></div>
+                  </div>
+                </div>
+                <div class="drawer-section">
+                  <div class="drawer-section-title">关联业务</div>
+                  <div class="related-row"><span>进行中的采购申请</span><span><strong>3</strong> 项 <span class="link" style="margin-left:8px">查看</span></span></div>
+                  <div class="related-row"><span>历史采购金额（本年）</span><span><strong>¥ 2,486,300</strong></span></div>
+                  <div class="related-row"><span>最近一次到货评价</span><span><span class="tag green">4.8</span> <span class="micro">12-16</span></span></div>
+                </div>
+                <div class="drawer-section">
+                  <div class="drawer-section-title">最近动态</div>
+                  <div class="timeline">
+                    <div class="timeline-item">
+                      <div class="timeline-title">许清和更新了“最近合作时间”</div>
+                      <div class="timeline-meta">2026-12-20 16:42</div>
+                    </div>
+                    <div class="timeline-item blue">
+                      <div class="timeline-title">采购申请 PA-20261219-018 审批通过</div>
+                      <div class="timeline-meta">2026-12-19 14:08 · 金额 ¥ 186,400</div>
+                    </div>
+                    <div class="timeline-item blue">
+                      <div class="timeline-title">梁舒然上传了年度框架协议</div>
+                      <div class="timeline-meta">2026-12-16 10:26 · 2 个附件</div>
+                    </div>
+                    <div class="timeline-item">
+                      <div class="timeline-title">系统生成了年度履约评估</div>
+                      <div class="timeline-meta">2026-12-01 09:00 · 评分 92</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="drawer-foot">
+                <button class="btn" style="flex:1">发起采购申请</button>
+                <button class="btn primary" style="flex:1"><svg class="icon sm"><use href="#i-edit"/></svg>打开完整记录</button>
+              </div>
+            </aside>
+          </div>
+        </main>
+      </div>
+    </section>
+    <section class="artboard" data-screen="flow">
+      <header class="designer-topbar">
+        <div class="designer-left">
+          <button class="back-btn"><svg class="icon sm" style="transform:rotate(180deg)"><use href="#i-arrow"/></svg></button>
+          <span class="designer-logo"><svg class="icon"><use href="#i-flow"/></svg></span>
+          <div>
+            <div class="designer-title">采购申请审批</div>
+            <div class="designer-meta"><span class="dot amber"></span><span>草稿</span><span>·</span><span>已自动保存 2 分钟前</span></div>
+          </div>
+        </div>
+        <nav class="designer-steps">
+          <div class="designer-step done"><span class="step-index">✓</span><span>表单设计</span></div>
+          <div class="designer-step done"><span class="step-index">✓</span><span>填单设置</span></div>
+          <div class="designer-step active"><span class="step-index">3</span><span>流程设定</span></div>
+        </nav>
+        <div class="designer-actions">
+          <button class="btn"><svg class="icon sm"><use href="#i-history"/></svg>版本记录</button>
+          <button class="btn"><svg class="icon sm"><use href="#i-eye"/></svg>预览</button>
+          <button class="btn primary"><svg class="icon sm"><use href="#i-save"/></svg>保存并发布</button>
+        </div>
+      </header>
+      <div class="designer-body">
+        <aside class="palette-panel">
+          <div class="designer-search"><svg class="icon sm"><use href="#i-search"/></svg><span>搜索流程节点</span></div>
+          <div class="palette-title">发起与审批</div>
+          <div class="palette-item"><span class="palette-icon" style="background:var(--green-soft);color:var(--green)"><svg class="icon sm"><use href="#i-play"/></svg></span><span>发起节点</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-item"><span class="palette-icon" style="background:var(--primary-soft);color:var(--primary)"><svg class="icon sm"><use href="#i-person"/></svg></span><span>审批节点</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-item"><span class="palette-icon" style="background:var(--blue-soft);color:#3373d2"><svg class="icon sm"><use href="#i-message"/></svg></span><span>抄送节点</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-title">逻辑与控制</div>
+          <div class="palette-item"><span class="palette-icon" style="background:#fff6e7;color:var(--amber)"><svg class="icon sm"><use href="#i-branch"/></svg></span><span>条件分支</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-item"><span class="palette-icon" style="background:var(--violet-soft);color:var(--violet)"><svg class="icon sm"><use href="#i-users"/></svg></span><span>并行分支</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-item"><span class="palette-icon"><svg class="icon sm"><use href="#i-archive"/></svg></span><span>结束节点</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-title">辅助能力</div>
+          <div class="palette-item"><span class="palette-icon"><svg class="icon sm"><use href="#i-clock"/></svg></span><span>超时处理</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div class="palette-item"><span class="palette-icon"><svg class="icon sm"><use href="#i-link"/></svg></span><span>自动动作</span><svg class="icon sm drag"><use href="#i-more"/></svg></div>
+          <div style="margin-top:22px;padding:10px;border:1px dashed #d5dae1;border-radius:5px;background:#fafbfc">
+            <div style="font-size:10px;font-weight:650;margin-bottom:5px">流程校验通过</div>
+            <div class="micro" style="line-height:1.6">3 个审批节点，2 条分支路径，无孤立节点。</div>
+          </div>
+        </aside>
+        <section class="flow-canvas-wrap">
+          <div class="canvas-toolbar">
+            <span class="canvas-chip"><svg class="icon xs"><use href="#i-grid"/></svg>自动布局</span>
+            <span class="canvas-chip">100%</span>
+            <span class="canvas-chip"><svg class="icon xs"><use href="#i-refresh"/></svg>适应画布</span>
+            <span class="canvas-chip" style="color:var(--ink-3)">7 个节点 · 6 条连线</span>
+          </div>
+          <div class="flow-board">
+            <svg class="flow-edges" viewBox="0 0 780 780">
+              <defs>
+                <marker id="flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#9ca8b7" stroke="none"/></marker>
+                <marker id="flow-arrow-active" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#ff684a" stroke="none"/></marker>
+              </defs>
+              <path class="active-edge" d="M390 120 L390 162" marker-end="url(#flow-arrow-active)"/>
+              <path class="active-edge" d="M390 240 L390 272" marker-end="url(#flow-arrow-active)"/>
+              <path d="M390 370 C390 403 193 390 193 424" marker-end="url(#flow-arrow)"/>
+              <path d="M390 370 C390 403 587 390 587 424" marker-end="url(#flow-arrow)"/>
+              <path d="M193 502 C193 557 390 551 390 614" marker-end="url(#flow-arrow)"/>
+              <path d="M587 502 C587 557 390 551 390 614" marker-end="url(#flow-arrow)"/>
+            </svg>
+            <div class="flow-node" style="left:269px;top:48px">
+              <span class="node-icon start"><svg class="icon"><use href="#i-play"/></svg></span>
+              <div><div class="node-kicker">发起人</div><div class="node-title">提交采购申请</div><div class="node-sub">部门成员均可发起</div></div>
+              <span class="node-plus"><svg class="icon xs"><use href="#i-plus"/></svg></span>
+            </div>
+            <div class="flow-node active" style="left:269px;top:168px">
+              <span class="node-icon approval"><svg class="icon"><use href="#i-person"/></svg></span>
+              <div><div class="node-kicker">审批节点</div><div class="node-title">直属上级审批</div><div class="node-sub">发起人的直接上级</div></div>
+              <span class="node-plus"><svg class="icon xs"><use href="#i-plus"/></svg></span>
+            </div>
+            <div class="condition-node">
+              <svg class="icon" style="color:var(--primary)"><use href="#i-branch"/></svg>
+              <strong>预算金额 ≥ 5,000</strong>
+              <span>条件分支</span>
+            </div>
+            <span class="branch-label" style="left:285px;top:390px">是</span>
+            <span class="branch-label" style="left:486px;top:390px">否</span>
+            <div class="flow-node" style="left:72px;top:430px">
+              <span class="node-icon finance"><svg class="icon"><use href="#i-database"/></svg></span>
+              <div><div class="node-kicker">审批节点</div><div class="node-title">财务复核</div><div class="node-sub">财务部 · 成本会计</div></div>
+              <span class="node-plus"><svg class="icon xs"><use href="#i-plus"/></svg></span>
+            </div>
+            <div class="flow-node" style="left:466px;top:430px">
+              <span class="node-icon leader"><svg class="icon"><use href="#i-users"/></svg></span>
+              <div><div class="node-kicker">审批节点</div><div class="node-title">总经理审批</div><div class="node-sub">高额采购最终审批</div></div>
+              <span class="node-plus"><svg class="icon xs"><use href="#i-plus"/></svg></span>
+            </div>
+            <div class="flow-node" style="left:269px;top:620px">
+              <span class="node-icon end"><svg class="icon"><use href="#i-archive"/></svg></span>
+              <div><div class="node-kicker">结束节点</div><div class="node-title">流程完成并归档</div><div class="node-sub">回写采购申请状态</div></div>
+            </div>
+          </div>
+        </section>
+        <aside class="inspector-panel">
+          <div class="inspector-head">
+            <span class="inspector-icon"><svg class="icon"><use href="#i-person"/></svg></span>
+            <div><div class="inspector-name">直属上级审批</div><div class="inspector-type">审批节点 · manager_approval</div></div>
+            <button class="icon-btn" style="margin-left:auto;width:28px;height:28px"><svg class="icon sm"><use href="#i-more"/></svg></button>
+          </div>
+          <div class="inspector-section">
+            <div class="section-title">节点信息</div>
+            <label class="form-label"><span class="required">*</span>节点名称</label>
+            <div class="form-control focus" style="margin-bottom:9px">直属上级审批</div>
+            <label class="form-label">节点说明</label>
+            <div class="form-control" style="color:var(--ink-4)">审批人可查看采购明细并补充意见</div>
+          </div>
+          <div class="inspector-section">
+            <div class="section-title">审批对象 <span class="right">按发起人动态解析</span></div>
+            <div class="radio-row">
+              <span class="radio-card active"><i class="radio-dot"></i>直属上级</span>
+              <span class="radio-card"><i class="radio-dot"></i>部门负责人</span>
+            </div>
+            <div class="radio-row">
+              <span class="radio-card"><i class="radio-dot"></i>指定成员</span>
+              <span class="radio-card"><i class="radio-dot"></i>角色</span>
+            </div>
+            <div class="assignee-box"><span class="avatar xs">林</span><span>发起人的直属上级</span><span class="micro" style="margin-left:auto">自动</span></div>
+            <div class="micro" style="margin-top:6px;line-height:1.5">发起人无直属上级时，自动流转至部门负责人。</div>
+          </div>
+          <div class="inspector-section">
+            <div class="section-title">多人处理</div>
+            <div class="radio-row">
+              <span class="radio-card active"><i class="radio-dot"></i>或签</span>
+              <span class="radio-card"><i class="radio-dot"></i>会签</span>
+              <span class="radio-card"><i class="radio-dot"></i>依次</span>
+            </div>
+            <div style="display:flex;align-items:center;margin-top:9px"><span style="font-size:10px;color:var(--ink-2)">允许转交</span><span class="switch" style="margin-left:auto"></span></div>
+            <div style="display:flex;align-items:center;margin-top:8px"><span style="font-size:10px;color:var(--ink-2)">允许加签</span><span class="switch off" style="margin-left:auto"></span></div>
+          </div>
+          <div class="inspector-section">
+            <div class="section-title">字段权限 <span class="right">E 可编辑 · R 只读 · H 隐藏</span></div>
+            <table class="permission-mini">
+              <thead><tr><th>字段</th><th style="text-align:center">发起</th><th style="text-align:center">当前</th><th style="text-align:center">财务</th></tr></thead>
+              <tbody>
+                <tr><td>预算金额</td><td style="text-align:center"><span class="perm-code e">E</span></td><td style="text-align:center"><span class="perm-code e">E</span></td><td style="text-align:center"><span class="perm-code r">R</span></td></tr>
+                <tr><td>供应商</td><td style="text-align:center"><span class="perm-code e">E</span></td><td style="text-align:center"><span class="perm-code r">R</span></td><td style="text-align:center"><span class="perm-code r">R</span></td></tr>
+                <tr><td>内部备注</td><td style="text-align:center"><span class="perm-code h">H</span></td><td style="text-align:center"><span class="perm-code e">E</span></td><td style="text-align:center"><span class="perm-code h">H</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="inspector-section">
+            <div class="section-title">超时设置</div>
+            <div style="display:flex;gap:8px"><div class="form-control" style="flex:1"><span>超过</span><strong>24</strong><span>小时</span></div><div class="form-control" style="width:102px">发送提醒</div></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+    <section class="artboard entity-page" data-screen="entity">
+      <header class="topbar admin-brand">
+        <div class="brand-zone">
+          <span class="brand-copy"><strong>南模生物 · 管理端</strong><span>ModelOrg Config Studio</span></span>
+        </div>
+        <div class="topbar-center"><span class="nav-section-label" style="padding-left:0">实体建模</span><span class="env-pill">草稿可编辑</span></div>
+        <div class="topbar-spacer"></div>
+        <div class="topbar-actions">
+          <button class="top-link"><svg class="icon sm"><use href="#i-arrow"/></svg>返回应用端</button>
+          <button class="icon-btn"><svg class="icon"><use href="#i-help"/></svg></button>
+          <div class="top-user"><span class="avatar">超</span><span>超级管理员</span><svg class="icon xs"><use href="#i-chevron"/></svg></div>
+        </div>
+      </header>
+      <div class="management-body">
+        <nav class="management-nav">
+          <div class="management-group">业务配置</div>
+          <div class="management-item active"><svg class="icon sm"><use href="#i-folder"/></svg><span>实体管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-flow"/></svg><span>流程管理</span></div>
+          <div class="management-group">系统管理</div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-menu"/></svg><span>菜单管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-person"/></svg><span>用户管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-users"/></svg><span>部门管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-lock"/></svg><span>角色管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-log"/></svg><span>日志管理</span></div>
+        </nav>
+        <main class="management-main">
+          <div class="admin-head">
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="entity-icon" style="width:38px;height:38px;background:var(--primary-soft);color:var(--primary)"><svg class="icon"><use href="#i-form"/></svg></span>
+              <div><div style="display:flex;align-items:center;gap:8px"><h1 style="font-size:20px">采购申请</h1><span class="tag green">已发布 v6</span><span class="tag grey">业务实体</span></div><p style="margin-top:4px;border:0;padding:0">维护字段结构、表单布局、关联关系与访问权限</p></div>
+            </div>
+            <div class="head-actions" style="margin-left:auto">
+              <button class="btn"><svg class="icon sm"><use href="#i-history"/></svg>版本管理</button>
+              <button class="btn"><svg class="icon sm"><use href="#i-eye"/></svg>预览运行页</button>
+              <button class="btn primary"><svg class="icon sm"><use href="#i-save"/></svg>保存并发布</button>
+            </div>
+          </div>
+          <div class="builder-layout">
+            <aside class="builder-panel field-palette">
+              <div class="builder-panel-head">字段组件 <span class="micro">拖入右侧画布</span></div>
+              <div class="field-palette-group">基础字段</div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-form"/></svg><span>单行文本</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-list"/></svg><span>多行文本</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-grid"/></svg><span>数字</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-calendar"/></svg><span>日期</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-check"/></svg><span>下拉选择</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-branch"/></svg><span>单选 / 多选</span></div>
+              <div class="field-palette-group">业务字段</div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-link"/></svg><span>关联记录</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-person"/></svg><span>成员</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-building"/></svg><span>部门</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-upload"/></svg><span>附件</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-grid"/></svg><span>子表</span></div>
+              <div class="field-palette-group">系统字段</div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-person"/></svg><span>创建人</span></div>
+              <div class="field-palette-item"><svg class="icon sm"><use href="#i-clock"/></svg><span>创建时间</span></div>
+            </aside>
+            <section class="builder-panel builder-center">
+              <div class="builder-tabs">
+                <span class="tab active">新建页</span>
+                <span class="tab">详情页</span>
+                <span class="tab">列表页</span>
+                <span class="tab">移动端</span>
+                <div class="builder-tabs-right">
+                  <button class="btn ghost sm"><svg class="icon sm"><use href="#i-refresh"/></svg></button>
+                  <button class="btn sm"><svg class="icon sm"><use href="#i-eye"/></svg>预览</button>
+                </div>
+              </div>
+              <div class="preview-area">
+                <div class="form-paper">
+                  <div class="form-paper-head">
+                    <div><div class="form-paper-title">采购申请</div><div class="form-paper-sub">新建记录表单 · 两列布局 · 640px</div></div>
+                    <span class="tag coral" style="margin-left:auto">业务表单</span>
+                    <span class="tag grey" style="margin-left:6px">12 个字段</span>
+                  </div>
+                  <div class="form-section">
+                    <div class="form-section-head">基础信息 <span>采购内容与归属</span></div>
+                    <div class="form-grid">
+                      <div class="form-field"><label class="form-label">申请编号</label><div class="fake-input"><span>系统自动生成</span></div></div>
+                      <div class="form-field"><label class="form-label"><span class="required">*</span>申请部门</label><div class="fake-input"><span>研发一部</span><span style="margin-left:auto;color:var(--ink-3)">⌄</span></div></div>
+                      <div class="form-field"><label class="form-label"><span class="required">*</span>采购类型</label><div class="fake-input"><span>实验动物与模型服务</span><span style="margin-left:auto;color:var(--ink-3)">⌄</span></div></div>
+                      <div class="form-field selected"><label class="form-label"><span class="required">*</span>预算金额</label><div class="fake-input"><span style="color:var(--ink-4)">请输入预算金额</span><span style="margin-left:auto;color:var(--ink-3)">CNY</span></div></div>
+                      <div class="form-field"><label class="form-label">期望到货日期</label><div class="fake-input"><span>2026-01-15</span><svg class="icon sm date-value"><use href="#i-calendar"/></svg></div></div>
+                      <div class="form-field"><label class="form-label">项目归属</label><div class="fake-input"><span>APOE 模型研发项目</span><span style="margin-left:auto;color:var(--ink-3)">⌄</span></div></div>
+                      <div class="form-field full"><label class="form-label"><span class="required">*</span>申请事由</label><div class="fake-input" style="height:48px;align-items:flex-start;padding-top:7px;color:var(--ink-4)">说明采购背景、用途与交付要求</div></div>
+                    </div>
+                  </div>
+                  <div class="form-section">
+                    <div class="form-section-head">供应商与采购明细 <span>关联供应商档案</span></div>
+                    <div class="form-grid">
+                      <div class="form-field"><label class="form-label">建议供应商</label><div class="fake-input"><span>华东实验动物中心</span><span class="tag green" style="margin-left:auto">合作中</span></div></div>
+                      <div class="form-field"><label class="form-label">付款方式</label><div class="fake-input"><span>月结 30 天</span><span style="margin-left:auto;color:var(--ink-3)">⌄</span></div></div>
+                      <div class="form-field full">
+                        <label class="form-label">采购明细</label>
+                        <div class="subtable">
+                          <div class="subtable-head"><span>品名 / 规格</span><span>数量</span><span>单价</span><span>小计</span></div>
+                          <div class="subtable-row"><span>C57BL/6J-APOE 小鼠</span><span>40 只</span><span>¥ 3,200</span><span>¥ 128,000</span></div>
+                          <div class="subtable-row"><span>基因型鉴定服务</span><span>40 份</span><span>¥ 680</span><span>¥ 27,200</span></div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+            <aside class="builder-panel">
+              <div class="builder-panel-head">字段属性 <span class="micro">预算金额 · budget_amount</span></div>
+              <div class="prop-body">
+                <div class="prop-tabs"><span class="prop-tab active">基础属性</span><span class="prop-tab">校验规则</span><span class="prop-tab">权限控制</span></div>
+                <div class="prop-group">
+                  <div class="prop-group-title">基础信息</div>
+                  <div class="prop-row"><label class="form-label"><span class="required">*</span>显示名称</label><div class="form-control focus">预算金额</div></div>
+                  <div class="prop-row"><label class="form-label">API 标识</label><div class="form-control" style="font-family:ui-monospace,Menlo,monospace;font-size:10px">budget_amount</div></div>
+                  <div class="prop-row two">
+                    <div><label class="form-label">字段类型</label><div class="form-control">小数</div></div>
+                    <div><label class="form-label">字段宽度</label><div class="form-control">1/2 列</div></div>
+                  </div>
+                  <div class="prop-row"><label class="form-label">占位提示</label><div class="form-control" style="color:var(--ink-3)">请输入预算金额</div></div>
+                </div>
+                <div class="prop-group">
+                  <div class="prop-group-title">数据格式</div>
+                  <div class="prop-row two">
+                    <div><label class="form-label">数值精度</label><div class="form-control">2 位小数</div></div>
+                    <div><label class="form-label">单位</label><div class="form-control">CNY</div></div>
+                  </div>
+                  <div class="prop-row"><label class="form-label">默认值</label><div class="form-control"><span style="color:var(--ink-3)">读取关联申请金额</span></div></div>
+                </div>
+                <div class="prop-group">
+                  <div class="prop-group-title">校验与行为</div>
+                  <div class="mini-check-row"><span class="mini-check on">✓</span><span>必填字段</span><span class="micro" style="margin-left:auto">提交时校验</span></div>
+                  <div class="mini-check-row"><span class="mini-check"></span><span>允许为 0</span></div>
+                  <div class="mini-check-row"><span class="mini-check on">✓</span><span>列表页显示</span></div>
+                  <div class="mini-check-row"><span class="mini-check on">✓</span><span>支持导出</span></div>
+                </div>
+                <div class="prop-group">
+                  <div class="prop-group-title">权限控制</div>
+                  <div class="form-control" style="justify-content:space-between"><span>业务字段</span><span class="tag coral">可编辑</span></div>
+                  <div class="micro" style="margin-top:7px;line-height:1.55">流程节点可按 E / R / H 覆盖；实体 ACL 为最终上限。</div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </main>
+      </div>
+    </section>
+    <section class="artboard governance" data-screen="governance">
+      <header class="topbar admin-brand">
+        <div class="brand-zone">
+          <span class="brand-copy"><strong>南模生物 · 管理端</strong><span>ModelOrg Config Studio</span></span>
+        </div>
+        <div class="topbar-center"><span class="nav-section-label" style="padding-left:0">系统治理</span><span class="env-pill">权限中心</span></div>
+        <div class="topbar-spacer"></div>
+        <div class="topbar-actions">
+          <button class="top-link"><svg class="icon sm"><use href="#i-arrow"/></svg>返回应用端</button>
+          <button class="icon-btn"><svg class="icon"><use href="#i-help"/></svg></button>
+          <div class="top-user"><span class="avatar">超</span><span>超级管理员</span><svg class="icon xs"><use href="#i-chevron"/></svg></div>
+        </div>
+      </header>
+      <div class="management-body">
+        <nav class="management-nav">
+          <div class="management-group">业务配置</div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-folder"/></svg><span>实体管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-flow"/></svg><span>流程管理</span></div>
+          <div class="management-group">系统管理</div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-menu"/></svg><span>菜单管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-person"/></svg><span>用户管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-users"/></svg><span>部门管理</span></div>
+          <div class="management-item active"><svg class="icon sm"><use href="#i-lock"/></svg><span>角色管理</span></div>
+          <div class="management-item"><svg class="icon sm"><use href="#i-log"/></svg><span>日志管理</span></div>
+        </nav>
+        <main class="management-main">
+          <div class="admin-head">
+            <h1>角色与权限</h1>
+            <p>统一维护角色、菜单可见范围与数据访问边界</p>
+            <div class="head-actions" style="margin-left:auto">
+              <button class="btn"><svg class="icon sm"><use href="#i-copy"/></svg>权限模板</button>
+              <button class="btn"><svg class="icon sm"><use href="#i-history"/></svg>变更记录</button>
+              <button class="btn primary"><svg class="icon sm"><use href="#i-plus"/></svg>新建角色</button>
+            </div>
+          </div>
+          <div class="gov-content">
+            <div class="gov-stats">
+              <div class="gov-stat"><span class="gov-stat-icon"><svg class="icon"><use href="#i-lock"/></svg></span><div><div class="gov-stat-value">7</div><div class="gov-stat-label">启用角色</div></div></div>
+              <div class="gov-stat"><span class="gov-stat-icon" style="background:var(--blue-soft);color:#3474d1"><svg class="icon"><use href="#i-users"/></svg></span><div><div class="gov-stat-value">42</div><div class="gov-stat-label">已授权用户</div></div></div>
+              <div class="gov-stat"><span class="gov-stat-icon" style="background:var(--green-soft);color:var(--green)"><svg class="icon"><use href="#i-menu"/></svg></span><div><div class="gov-stat-value">17</div><div class="gov-stat-label">可配置入口</div></div></div>
+              <div class="gov-stat"><span class="gov-stat-icon" style="background:var(--amber-soft);color:var(--amber)"><svg class="icon"><use href="#i-log"/></svg></span><div><div class="gov-stat-value" style="font-size:14px">2 分钟前</div><div class="gov-stat-label">最近权限变更</div></div></div>
+            </div>
+            <div class="gov-grid">
+              <section class="roles-panel">
+                <div class="roles-toolbar">
+                  <div class="form-control roles-search"><svg class="icon sm"><use href="#i-search"/></svg><span style="color:var(--ink-3)">搜索角色名称或编码</span></div>
+                  <button class="btn sm"><svg class="icon sm"><use href="#i-filter"/></svg></button>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon coral"><svg class="icon"><use href="#i-lock"/></svg></span>
+                  <div><div class="role-name">超级管理员</div><div class="role-code">super_admin</div></div>
+                  <div class="role-stat"><strong>2 人</strong><span>全部权限</span></div>
+                </div>
+                <div class="role-row active">
+                  <span class="role-icon"><svg class="icon"><use href="#i-folder"/></svg></span>
+                  <div><div class="role-name">采购专员</div><div class="role-code">procurement_specialist</div></div>
+                  <div class="role-stat"><strong>8 人</strong><span>5 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon green"><svg class="icon"><use href="#i-grid"/></svg></span>
+                  <div><div class="role-name">研发项目负责人</div><div class="role-code">project_owner</div></div>
+                  <div class="role-stat"><strong>12 人</strong><span>7 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon violet"><svg class="icon"><use href="#i-database"/></svg></span>
+                  <div><div class="role-name">财务审核</div><div class="role-code">finance_reviewer</div></div>
+                  <div class="role-stat"><strong>4 人</strong><span>4 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon"><svg class="icon"><use href="#i-person"/></svg></span>
+                  <div><div class="role-name">人事行政</div><div class="role-code">hr_admin</div></div>
+                  <div class="role-stat"><strong>5 人</strong><span>4 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon green"><svg class="icon"><use href="#i-check"/></svg></span>
+                  <div><div class="role-name">质量与合规</div><div class="role-code">quality_compliance</div></div>
+                  <div class="role-stat"><strong>6 人</strong><span>6 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon"><svg class="icon"><use href="#i-eye"/></svg></span>
+                  <div><div class="role-name">访客只读</div><div class="role-code">guest_readonly</div></div>
+                  <div class="role-stat"><strong>5 人</strong><span>2 项菜单</span></div>
+                </div>
+                <div class="role-row">
+                  <span class="role-icon violet"><svg class="icon"><use href="#i-clock"/></svg></span>
+                  <div><div class="role-name">流程审计员</div><div class="role-code">flow_auditor</div></div>
+                  <div class="role-stat"><strong>0 人</strong><span>已停用</span></div>
+                </div>
+              </section>
+              <section class="permission-panel">
+                <div class="permission-head">
+                  <span class="role-icon" style="width:36px;height:36px"><svg class="icon"><use href="#i-folder"/></svg></span>
+                  <div><div class="permission-title">采购专员</div><div class="permission-meta">procurement_specialist · 8 位成员 · 最近修改于 12-19 16:24</div></div>
+                  <span class="tag" style="margin-left:auto;color:var(--amber);background:var(--amber-soft)">已同步</span>
+                </div>
+                <div class="permission-tabs">
+                  <span class="tab active">菜单与页面</span>
+                  <span class="tab">数据范围</span>
+                  <span class="tab">应用权限</span>
+                  <span class="tab">成员 <i class="tab-count">8</i></span>
+                </div>
+                <div class="permission-content">
+                  <div class="perm-box">
+                    <div class="perm-box-head"><span class="mini-check on" style="margin-right:8px">✓</span><span>应用入口</span><span class="micro" style="margin-left:auto">已选 5 / 17</span></div>
+                    <div class="perm-group-title"><span class="mini-check on">✓</span><span>工作台</span><span class="micro" style="margin-left:auto">3 项</span></div>
+                    <div class="perm-line"><span class="mini-check on">✓</span><span>工作台首页</span><span class="micro">页面</span></div>
+                    <div class="perm-line"><span class="mini-check on">✓</span><span>待办中心</span><span class="micro">页面</span></div>
+                    <div class="perm-line"><span class="mini-check on">✓</span><span>消息中心</span><span class="micro">页面</span></div>
+                    <div class="perm-group-title"><span class="mini-check on">✓</span><span>采购与供应链</span><span class="micro" style="margin-left:auto">2 项</span></div>
+                    <div class="perm-line"><span class="mini-check on">✓</span><span>供应商档案</span><span class="micro">实体</span></div>
+                    <div class="perm-line"><span class="mini-check on">✓</span><span>采购申请</span><span class="micro">流程</span></div>
+                    <div class="perm-group-title"><span class="mini-check"></span><span>研发与项目</span><span class="micro" style="margin-left:auto">4 项</span></div>
+                    <div class="perm-line"><span class="mini-check"></span><span>实验动物批次</span><span class="micro">实体</span></div>
+                    <div class="perm-line"><span class="mini-check"></span><span>委托繁育申请</span><span class="micro">流程</span></div>
+                    <div class="perm-group-title"><span class="mini-check"></span><span>系统管理</span><span class="micro" style="margin-left:auto">0 项</span></div>
+                    <div class="perm-line"><span class="mini-check"></span><span>用户与角色管理</span><span class="micro">仅超管</span></div>
+                  </div>
+                  <div>
+                    <div class="perm-box" style="margin-bottom:10px">
+                      <div class="perm-box-head"><span>数据范围</span><span class="tag coral" style="margin-left:auto">按部门</span></div>
+                      <div class="scope-card">
+                        <div class="scope-option active"><i class="radio-dot" style="border:3px solid var(--primary)"></i><span>本部门及下级部门</span><span class="micro" style="margin-left:auto">默认</span></div>
+                        <div class="scope-option"><i class="radio-dot"></i><span>仅本人负责的数据</span></div>
+                        <div class="scope-option"><i class="radio-dot"></i><span>指定部门</span><span class="micro" style="margin-left:auto">采购部</span></div>
+                        <div class="scope-option" style="margin-bottom:0"><i class="radio-dot"></i><span>全部数据</span></div>
+                      </div>
+                    </div>
+                    <div class="perm-box" style="margin-bottom:12px">
+                      <div class="perm-box-head"><span>字段与操作权限</span><span class="micro" style="margin-left:auto">实体 ACL</span></div>
+                      <div class="prop-body" style="padding:9px 10px">
+                        <div class="mini-check-row" style="height:27px"><span class="mini-check on">✓</span><span>查看供应商档案</span><span class="tag green" style="margin-left:auto">可查看</span></div>
+                        <div class="mini-check-row" style="height:27px"><span class="mini-check on">✓</span><span>编辑联系人信息</span><span class="tag blue" style="margin-left:auto">可编辑</span></div>
+                        <div class="mini-check-row" style="height:27px"><span class="mini-check"></span><span>查看合同附件</span><span class="tag grey" style="margin-left:auto">隐藏</span></div>
+                        <div class="mini-check-row" style="height:27px"><span class="mini-check"></span><span>导出敏感字段</span><span class="tag red" style="margin-left:auto">禁止</span></div>
+                      </div>
+                    </div>
+                    <div class="perm-box">
+                      <div class="perm-box-head"><span>审批与代理边界</span></div>
+                      <div class="prop-body" style="padding:9px 10px">
+                        <div style="display:flex;align-items:center;height:27px"><span style="font-size:10px;color:var(--ink-2)">允许代理审批</span><span class="switch off" style="margin-left:auto"></span></div>
+                        <div style="display:flex;align-items:center;height:27px"><span style="font-size:10px;color:var(--ink-2)">单笔采购上限</span><span style="margin-left:auto;font-size:10px;font-weight:650">¥ 50,000</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="permission-foot">
+                  <span class="note">权限变更将记录到字段级审计日志，并在用户下次请求时立即生效。</span>
+                  <button class="btn">重置</button>
+                  <button class="btn primary"><svg class="icon sm"><use href="#i-save"/></svg>保存权限</button>
+                </div>
+              </section>
+            </div>
+          </div>
+        </main>
+      </div>
+    </section>
+    <section class="artboard guide" data-screen="guide">
+      <header class="guide-head">
+        <div class="guide-brand">
+          <div><div class="guide-kicker">ModelOrg Design Direction · 2026</div><h1>企业工作台视觉升级提案</h1></div>
+        </div>
+        <div class="guide-version">基于现有 V3 视觉基因<br>暖橙主色 · 浅蓝侧轨 · 高密度业务界面</div>
+      </header>
+      <div class="guide-body">
+        <section class="guide-left">
+          <h2 class="guide-statement">克制、清晰、<br><em>每一步都可追踪。</em></h2>
+          <p class="guide-desc">不重做一套陌生皮肤，而是在现有风格上建立更稳定的层级、更明确的状态反馈和更适合长流程工作的页面骨架。设计服务于效率，不抢走业务信息的注意力。</p>
+          <div class="guide-label">CORE PALETTE / 核心色</div>
+          <div class="palette-row">
+            <div class="swatch"><div class="swatch-color" style="background:#ff684a"></div><div class="swatch-copy"><strong>Signal Coral</strong>#FF684A</div></div>
+            <div class="swatch"><div class="swatch-color" style="background:#18212d"></div><div class="swatch-copy"><strong>Deep Navy</strong>#18212D</div></div>
+            <div class="swatch"><div class="swatch-color" style="background:#b6d9ff"></div><div class="swatch-copy"><strong>Rail Blue</strong>#B6D9FF</div></div>
+            <div class="swatch"><div class="swatch-color" style="background:#f3f5f8"></div><div class="swatch-copy"><strong>Canvas</strong>#F3F5F8</div></div>
+            <div class="swatch"><div class="swatch-color" style="background:#08794d"></div><div class="swatch-copy"><strong>Success</strong>#08794D</div></div>
+          </div>
+          <div class="guide-label">TYPE SCALE / 中文与数字层级</div>
+          <div class="type-specimen"><span class="type-size">22 / 28 · 760</span><span style="font-size:22px;font-weight:760;letter-spacing:-.5px">工作台与业务标题</span></div>
+          <div class="type-specimen"><span class="type-size">13 / 20 · 650</span><span style="font-size:14px;font-weight:650">面板标题、流程节点与重要数据</span></div>
+          <div class="type-specimen"><span class="type-size">11 / 18 · 500</span><span style="font-size:12px">表格内容、字段值、按钮与常规说明</span></div>
+          <div class="type-specimen"><span class="type-size">9 / 14 · 400</span><span style="font-size:10px;color:#7b8388">辅助信息、节点标识、元数据与时间</span></div>
+          <div class="guide-principles">
+            <div class="principle"><strong>信息先于装饰</strong><span>优先级靠留白、字重、颜色建立，不依赖大面积渐变与重阴影。</span></div>
+            <div class="principle"><strong>操作始终可见</strong><span>主操作固定使用暖橙色，危险、成功、分支状态不混用。</span></div>
+            <div class="principle"><strong>密度可读可控</strong><span>桌面端保持 12–13px 业务正文，以 4px 基准节奏控制间距。</span></div>
+          </div>
+        </section>
+        <section class="guide-right">
+          <div class="guide-components">
+            <div class="spec-card">
+              <div class="spec-card-title">基础组件 <span>BUTTON · TAG · INPUT · TABLE</span></div>
+              <div class="button-specimen">
+                <button class="btn primary"><svg class="icon sm"><use href="#i-plus"/></svg>新建</button>
+                <button class="btn">次要操作</button>
+                <button class="btn soft">强调操作</button>
+                <button class="btn ghost">文本按钮</button>
+              </div>
+              <div class="tag-specimen">
+                <span class="tag coral">审批中</span><span class="tag green">已通过</span><span class="tag amber">待补充</span><span class="tag red">已退回</span><span class="tag blue">采购流程</span><span class="tag grey">草稿</span>
+              </div>
+              <div class="control-specimen">
+                <div class="form-control focus"><svg class="icon sm"><use href="#i-search"/></svg><span>搜索名称或编号</span></div>
+                <div class="form-control"><span style="color:var(--ink-3)">全部状态</span><svg class="icon sm" style="margin-left:auto"><use href="#i-chevron"/></svg></div>
+              </div>
+              <div class="sample-panel">
+                <div class="sample-panel-head"><span>最近更新</span><span class="panel-link" style="margin-left:auto">查看全部</span></div>
+                <div class="sample-row"><span style="font-weight:600">小鼠品系委托繁育申请</span><span>研发一部</span><span class="tag coral">审批中</span></div>
+                <div class="sample-row"><span style="font-weight:600">抗体定制采购申请</span><span>采购部</span><span class="tag green">已通过</span></div>
+                <div class="sample-row"><span style="font-weight:600">2026 Q1 试剂采购计划</span><span>供应链中心</span><span class="tag amber">草稿</span></div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;border-top:1px solid var(--line-soft);padding-top:10px">
+                <span class="avatar">林</span><span style="font-size:9px;color:var(--ink-3)">用户与身份统一使用圆形头像与低饱和底色</span>
+              </div>
+            </div>
+            <div class="spec-card">
+              <div class="spec-card-title">结构、导航与流程节点 <span>LAYOUT · NAV · FLOW</span></div>
+              <div class="mini-nav">
+                <div class="mini-rail"><i></i><i class="active"></i><i></i><i></i></div>
+                <div class="mini-side"><i style="width:70%;background:var(--primary);height:8px;margin-bottom:3px"></i><i class="active"></i><i></i><i></i><i></i></div>
+                <div class="mini-workspace">
+                  <div class="mini-kpis"><i></i><i></i></div>
+                  <div class="mini-table"></div>
+                </div>
+              </div>
+              <div style="font-size:9px;line-height:1.6;color:#737b80;margin:9px 0 15px">最左侧浅蓝轨道是一级大模块，中间白色侧栏只展示当前大模块下的子模块；最右侧内容区承载菜单对应的列表页、详情页与操作。</div>
+              <div class="sample-node">
+                <span class="node-icon approval"><svg class="icon"><use href="#i-person"/></svg></span>
+                <div><div class="node-kicker">审批节点 · 已选中</div><div class="node-title">直属上级审批</div><div class="node-sub">发起人的直接上级</div></div>
+                <span class="tag coral" style="margin-left:auto">当前</span>
+              </div>
+              <div class="sample-panel">
+                <div class="sample-panel-head"><span>页面结构规则</span><span style="margin-left:auto;color:var(--ink-3)">3 条</span></div>
+                <div style="padding:9px 10px;display:grid;gap:8px">
+                  <div style="display:flex;gap:7px;font-size:9px;color:var(--ink-2)"><span class="dot" style="background:var(--primary);margin-top:3px"></span><span>页面标题固定承载对象名称、状态与主操作</span></div>
+                  <div style="display:flex;gap:7px;font-size:9px;color:var(--ink-2)"><span class="dot" style="background:var(--blue);margin-top:3px"></span><span>筛选放内容上方，详情与属性优先使用右侧面板</span></div>
+                  <div style="display:flex;gap:7px;font-size:9px;color:var(--ink-2)"><span class="dot" style="background:var(--green);margin-top:3px"></span><span>流程连线只标识方向，当前路径与选中节点使用主色</span></div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;margin-top:11px">
+                <div class="form-control" style="flex:1"><span>圆角</span><strong style="margin-left:auto">4–7px</strong></div>
+                <div class="form-control" style="flex:1"><span>控件高度</span><strong style="margin-left:auto">30–34px</strong></div>
+                <div class="form-control" style="flex:1"><span>边框</span><strong style="margin-left:auto">1px</strong></div>
+              </div>
+            </div>
+          </div>
+          <div class="guide-bottom">
+            <div class="guide-bottom-cell"><small>01 · Brand Memory</small><strong>保留识别资产</strong><span>暖橙 #FF684A、深海军蓝标题、浅蓝侧轨与紧凑顶栏共同构成 ModelOrg 的识别锚点。</span></div>
+            <div class="guide-bottom-cell"><small>02 · Density</small><strong>桌面端高密度</strong><span>一屏优先展示任务和上下文，避免大卡片、低信息量和重复标题。</span><div class="density-demo"><i style="height:11px"></i><i style="height:18px"></i><i style="height:25px"></i><i style="height:34px"></i><i style="height:27px"></i><i style="height:20px"></i></div></div>
+            <div class="guide-bottom-cell"><small>03 · Feedback</small><strong>状态一眼可辨</strong><span>进行中、通过、退回、草稿仅使用低饱和底色标签；主色只保留给当前选择与关键动作。</span></div>
+            <div class="guide-bottom-cell" style="background:rgba(255,104,74,.12)"><small>04 · Direction</small><strong>下一步落地</strong><span>先建立 Token 与基础组件，再依次覆盖工作台、业务数据、两个设计器和权限治理页面。</span></div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const current = new URLSearchParams(location.search).get("screen") || "overview";
+    const backgrounds = {
+      overview: "#f3f0e9",
+      guide: "#f6f3ec",
+      workbench: "#f4f6f8",
+      records: "#ffffff",
+      flow: "#f5f7f9",
+      entity: "#f5f6f8",
+      governance: "#f5f6f8"
+    };
+    document.body.style.background = backgrounds[current] || "#ffffff";
+    document.querySelectorAll(".artboard").forEach((node) => {
+      node.classList.toggle("active", node.dataset.screen === current);
+    });
+    const fitArtboard = () => {
+      const scale = Math.min(window.innerWidth / 1600, window.innerHeight / 900);
+      document.documentElement.style.setProperty("--fit-scale", String(scale));
+    };
+    fitArtboard();
+    window.addEventListener("resize", fitArtboard);
+  </script>
+</body>
+</html>
