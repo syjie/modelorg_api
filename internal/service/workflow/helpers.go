@@ -56,12 +56,14 @@ func valueText(v any) string {
 		}
 		return "false"
 	case time.Time:
-		return x.Format(time.RFC3339Nano)
+		// 统一到业务时区再格式化：同一时刻从数据库读回时时区可能不同
+		//（如 CI 的 PostgreSQL 为 UTC），不归一化会导致审计字符串对不上。
+		return x.In(apptime.Location).Format(time.RFC3339Nano)
 	case *time.Time:
 		if x == nil {
 			return ""
 		}
-		return x.Format(time.RFC3339Nano)
+		return x.In(apptime.Location).Format(time.RFC3339Nano)
 	default:
 		raw, err := json.Marshal(x)
 		if err == nil {
