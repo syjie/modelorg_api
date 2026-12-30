@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 	"modelorg-api/internal/service/entity"
 
 	"gorm.io/gorm"
@@ -21,12 +22,16 @@ func snapshotNodesToMaps(nodes []FlowNodeDTO) ([]map[string]any, error) {
 	if len(nodes) == 0 {
 		return []map[string]any{}, nil
 	}
-	raw, err := json.Marshal(nodes)
+	normalized, err := normalizeNodes(nodes)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(normalized)
 	if err != nil {
 		return nil, err
 	}
 	var out []map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -44,10 +49,10 @@ func snapshotMapsToNodes(rows []map[string]any) ([]FlowNodeDTO, error) {
 		return nil, err
 	}
 	var out []FlowNodeDTO
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("实例节点快照解析失败: %w", err)
 	}
-	return out, nil
+	return normalizeNodes(out)
 }
 
 func buildInstanceSnapshot(def *model.FlowDefinition, nodes []FlowNodeDTO, ed *entity.EntityDetail) (instanceDesignSnapshot, error) {

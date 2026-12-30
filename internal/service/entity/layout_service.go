@@ -10,6 +10,7 @@ import (
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 
 	"gorm.io/gorm"
 )
@@ -79,17 +80,19 @@ func SaveLayout(
 		}
 		return nil, err
 	}
-	allowedFields, err := layoutAllowedFields(db, entityID)
-	if err != nil {
-		return nil, err
-	}
-	schema, err := normalizeLayoutSchema(in.SchemaJSON, allowedFields)
-	if err != nil {
-		return nil, err
-	}
-
 	var saved model.EntityLayout
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockLiveDesignWrite(tx, entityID); err != nil {
+			return err
+		}
+		allowedFields, err := layoutAllowedFields(tx, entityID)
+		if err != nil {
+			return err
+		}
+		schema, err := normalizeLayoutSchema(in.SchemaJSON, allowedFields)
+		if err != nil {
+			return err
+		}
 		var existing model.EntityLayout
 		findErr := tx.Where("entity_id = ? AND layout_type = ?", entityID, layoutType).
 			Order("is_default DESC, id ASC").
@@ -130,6 +133,9 @@ func SaveLayout(
 			if err := tx.Model(&existing).Updates(updates).Error; err != nil {
 				return err
 			}
+			if err := validateEntityDesignWrite(tx, entityID); err != nil {
+				return err
+			}
 			if err := auditLayoutUpdate(
 				tx,
 				uid,
@@ -155,6 +161,9 @@ func SaveLayout(
 				UpdateUID:  uid,
 			}
 			if err := tx.Create(&saved).Error; err != nil {
+				return err
+			}
+			if err := validateEntityDesignWrite(tx, entityID); err != nil {
 				return err
 			}
 			schemaText, err := jsonbText(schema)
@@ -192,7 +201,7 @@ func validateLayoutType(layoutType string) error {
 func layoutAllowedFields(db *gorm.DB, entityID int64) (map[string]struct{}, error) {
 	var names []string
 	if err := db.Model(&model.EntityField{}).
-		Where("entity_id = ?", entityID).
+		Where("entity_id = ? AND status = ?", entityID, model.FieldStatusEnabled).
 		Pluck("field", &names).Error; err != nil {
 		return nil, err
 	}
@@ -219,7 +228,7 @@ func normalizeLayoutSchema(schema map[string]any, allowed map[string]struct{}) (
 		return nil, fmt.Errorf("%w：fields 不是合法数组", ErrLayoutFieldInvalid)
 	}
 	var fields []map[string]any
-	if err := json.Unmarshal(encoded, &fields); err != nil {
+	if err := jsoncodec.Unmarshal(encoded, &fields); err != nil {
 		return nil, fmt.Errorf("%w：fields 不是合法数组", ErrLayoutFieldInvalid)
 	}
 

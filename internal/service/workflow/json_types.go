@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 )
 
 // JSONMap 同时接受 JSON 对象与 JSON 字符串形式对象的元数据块。
@@ -30,7 +33,7 @@ func (m *JSONMap) UnmarshalJSON(data []byte) error {
 		}
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &obj); err != nil {
 		return fmt.Errorf("JSON 对象格式不正确：%w", err)
 	}
 	*m = obj
@@ -69,7 +72,7 @@ func (l *JSONList) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("第 %d 项不是对象", i+1)
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(trimmed, &obj); err != nil {
+		if err := jsoncodec.Unmarshal(trimmed, &obj); err != nil {
 			return fmt.Errorf("第 %d 项不是合法对象：%w", i+1, err)
 		}
 		out = append(out, obj)
@@ -84,9 +87,11 @@ func asMap(v any) (map[string]any, bool) {
 		return x, true
 	case JSONMap:
 		return map[string]any(x), true
+	case model.JSONObject:
+		return map[string]any(x), true
 	case json.RawMessage:
 		var out map[string]any
-		if err := json.Unmarshal(x, &out); err == nil {
+		if err := jsoncodec.Unmarshal(x, &out); err == nil {
 			return out, true
 		}
 	}
@@ -104,6 +109,12 @@ func asSlice(v any) ([]any, bool) {
 		}
 		return out, true
 	case JSONList:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = x[i]
+		}
+		return out, true
+	case model.JSONArray:
 		out := make([]any, len(x))
 		for i := range x {
 			out[i] = x[i]
@@ -228,6 +239,12 @@ func cloneJSONValue(v any) any {
 			out[k] = cloneJSONValue(vv)
 		}
 		return out
+	case model.JSONObject:
+		out := make(map[string]any, len(x))
+		for k, vv := range x {
+			out[k] = cloneJSONValue(vv)
+		}
+		return out
 	case []any:
 		out := make([]any, len(x))
 		for i := range x {
@@ -235,6 +252,12 @@ func cloneJSONValue(v any) any {
 		}
 		return out
 	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i := range x {
+			out[i], _ = cloneJSONValue(x[i]).(map[string]any)
+		}
+		return out
+	case model.JSONArray:
 		out := make([]map[string]any, len(x))
 		for i := range x {
 			out[i], _ = cloneJSONValue(x[i]).(map[string]any)
@@ -259,7 +282,7 @@ func mapFromStruct(v any) (map[string]any, error) {
 		return nil, err
 	}
 	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

@@ -53,7 +53,9 @@ func Login(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 func Me(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uid := c.GetInt64(middleware.CtxUID)
+		deptID := c.GetInt64(middleware.CtxDeptID)
 		mustChangePassword := false
+		deptName := ""
 		if db != nil && uid > 0 {
 			value, err := system.GetMustChangePassword(db, uid)
 			if err != nil {
@@ -67,12 +69,19 @@ func Me(db *gorm.DB) gin.HandlerFunc {
 				return
 			}
 			mustChangePassword = value
+			deptName, err = system.GetDeptName(db, deptID)
+			if err != nil {
+				log.Printf("auth me dept error: %v", err)
+				response.Error(c, 500, "获取用户信息失败")
+				return
+			}
 		}
 		response.OK(c, gin.H{
 			"uid":                  uid,
 			"username":             c.GetString(middleware.CtxUsername),
 			"nickname":             c.GetString(middleware.CtxNickname),
-			"dept_id":              c.GetInt64(middleware.CtxDeptID),
+			"dept_id":              deptID,
+			"dept_name":            deptName,
 			"is_super":             c.GetBool(middleware.CtxIsSuper),
 			"must_change_password": mustChangePassword,
 		})

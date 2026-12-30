@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -47,6 +48,7 @@ func ScanTimeoutTasks(db *gorm.DB, now time.Time) (int, error) {
 		}
 		marked := false
 		err = db.Transaction(func(tx *gorm.DB) error {
+			tx = apptime.WithDB(tx, now)
 			var txErr error
 			marked, txErr = markTaskTimeoutTx(tx, task.ID, now)
 			return txErr
@@ -84,9 +86,9 @@ func markTaskTimeoutTx(tx *gorm.DB, taskID int64, now time.Time) (bool, error) {
 		}
 		return false, err
 	}
-	var inst model.FlowInstance
-	if err := tx.Clauses(lockForUpdate()).First(&inst, probe.InstanceID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	inst, err := lockInstanceByID(tx, probe.InstanceID)
+	if err != nil {
+		if errors.Is(err, ErrInstanceNotFound) {
 			return false, nil
 		}
 		return false, err
@@ -98,14 +100,14 @@ func markTaskTimeoutTx(tx *gorm.DB, taskID int64, now time.Time) (bool, error) {
 		}
 		return false, err
 	}
-	if task.InstanceID != inst.ID || !shouldNotifyTimeout(&task, &inst, now) {
+	if task.InstanceID != inst.ID || !shouldNotifyTimeout(&task, inst, now) {
 		return false, nil
 	}
 	res := tx.Model(&model.FlowTask{}).
 		Where("id = ? AND timeout_notified = ?", task.ID, false).
 		Updates(map[string]any{
 			"timeout_notified": true,
-			"update_time":      time.Now(),
+			"update_time":      apptime.FromDB(tx),
 		})
 	if res.Error != nil {
 		return false, res.Error
@@ -118,8 +120,8 @@ func markTaskTimeoutTx(tx *gorm.DB, taskID int64, now time.Time) (bool, error) {
 		return false, err
 	}
 	if err := notifyFlowMessageTx(tx, 0, task.AssigneeUID, model.MessageTypeTodo,
-		"审批超时："+inst.Title,
-		fmt.Sprintf("任务「%s」已超时，请及时处理：%s", task.NodeName, inst.Title),
+		"审批任务已超时",
+		fmt.Sprintf("任务「%s」已超时，请及时处理", task.NodeName),
 		inst.ID); err != nil {
 		return false, err
 	}
@@ -222,6 +224,9 @@ func normalizeBackgroundInterval(interval time.Duration) time.Duration {
 func runBackgroundCycle(db *gorm.DB, now time.Time) {
 	if _, err := ScanTimeoutTasks(db, now); err != nil {
 		log.Printf("flow worker: scan timeout tasks failed: %v", err)
+	}
+	if _, err := ProcessFlowNodeExecutions(db, now, 100); err != nil {
+		log.Printf("flow worker: process node executions failed: %v", err)
 	}
 	if _, err := ReconcileWritebacks(db); err != nil {
 		log.Printf("flow worker: reconcile writebacks failed: %v", err)

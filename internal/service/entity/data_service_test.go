@@ -1,12 +1,14 @@
 package entity
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/decimal"
 )
 
 func TestBuildRecordUpdatesTitle(t *testing.T) {
@@ -19,6 +21,70 @@ func TestBuildRecordUpdatesTitle(t *testing.T) {
 	}
 	if updates["title"] != "新标题" {
 		t.Fatalf("title 应写入 updates，got %#v", updates["title"])
+	}
+}
+
+func TestValidateFieldValueUsesExactDecimalBounds(t *testing.T) {
+	field := &model.EntityField{
+		Field: "amount", Label: "金额", Type: "number",
+		ValidateJSON: map[string]any{
+			"max_value": json.Number("9007199254740992"),
+		},
+	}
+	err := ValidateFieldValue(field, "9007199254740993")
+	if !errors.Is(err, ErrValidateFailed) || !strings.Contains(err.Error(), "9007199254740992") {
+		t.Fatalf("value above exact max = %v", err)
+	}
+	if err := ValidateFieldValue(field, "9007199254740992"); err != nil {
+		t.Fatalf("value at exact max = %v", err)
+	}
+	field.ValidateJSON["min_value"] = json.Number("9007199254740993")
+	field.ValidateJSON["max_value"] = json.Number("9007199254740994")
+	if err := ValidateFieldValue(field, "1/2"); !errors.Is(err, ErrValidateFailed) {
+		t.Fatalf("fraction expression must be rejected, got %v", err)
+	}
+}
+
+func TestPrepareCreateValuesBeforeFormulaEvaluation(t *testing.T) {
+	fields := []model.EntityField{
+		{
+			Field: "price", Label: "单价", Type: "number",
+			Status:        model.FieldStatusEnabled,
+			DefaultSource: DefaultSourceFixed,
+			PropsJSON:     model.JSONObject{"default_value": json.Number("2")},
+		},
+		{
+			Field: "total", Label: "合计", Type: "number",
+			Status:      model.FieldStatusEnabled,
+			PropsJSON:   model.JSONObject{"precision": json.Number("20"), "scale": json.Number("4")},
+			FormulaJSON: model.JSONObject{"expression": "price * 3"},
+		},
+	}
+	now := time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
+	prepared := prepareCreateValues(fields, map[string]any{}, 7, 9, now)
+	if !decimal.Equal(prepared["price"], "2") {
+		t.Fatalf("prepared default = %#v, want exact 2", prepared["price"])
+	}
+	evaluated, err := applyEntityFormulas(
+		&EntityDetail{Entity: &model.Entity{ID: 1}, Fields: fields},
+		prepared, 7, 9, now,
+	)
+	if err != nil {
+		t.Fatalf("applyEntityFormulas error = %v", err)
+	}
+	if !decimal.Equal(evaluated["total"], "6") {
+		t.Fatalf("formula result = %#v, want 6 from the default value", evaluated["total"])
+	}
+}
+
+func TestJSONNumericIDsAndSlicesAreAccepted(t *testing.T) {
+	id, err := toInt64Safe(json.Number("9007199254740993"))
+	if err != nil || id != 9007199254740993 {
+		t.Fatalf("toInt64Safe(json.Number) = (%d, %v)", id, err)
+	}
+	ids, err := toInt64Slice([]any{json.Number("1"), json.Number("2")})
+	if err != nil || len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("toInt64Slice([]json.Number) = (%v, %v)", ids, err)
 	}
 }
 
@@ -337,6 +403,35 @@ func TestConvertExtendedControls(t *testing.T) {
 	}
 	if got, ok := columns["source"].([]string); !ok || len(got) != 2 {
 		t.Fatalf("dataSource column = %#v", columns["source"])
+	}
+}
+
+func TestConvertForInsertAllowsNullNumericFormulaResult(t *testing.T) {
+	field := model.EntityField{Field: "amount", Label: "金额", Type: "number"}
+	columns, err := convertForInsert(&field, nil)
+	if err != nil {
+		t.Fatalf("convertForInsert(nil) error = %v", err)
+	}
+	if value, exists := columns["amount"]; !exists || value != nil {
+		t.Fatalf("columns = %+v, want amount NULL", columns)
+	}
+	columns, err = convertForInsert(&field, json.Number("99999999999999.99"))
+	if err != nil {
+		t.Fatalf("convertForInsert(decimal) error = %v", err)
+	}
+	if columns["amount"] != "99999999999999.99" {
+		t.Fatalf("decimal column = %#v, want exact decimal string", columns["amount"])
+	}
+}
+
+func TestNormalizeRowPreservesExactNumericText(t *testing.T) {
+	fields := []model.EntityField{
+		{Field: "amount", Label: "金额", Type: "number", Status: model.FieldStatusEnabled},
+	}
+	row := map[string]any{"amount": []byte("99999999999999.99")}
+	normalizeRowForFields(row, fields)
+	if row["amount"] != "99999999999999.99" {
+		t.Fatalf("normalized amount = %#v, want exact decimal string", row["amount"])
 	}
 }
 

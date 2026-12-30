@@ -61,3 +61,28 @@ func TestValidateFieldInputBasicsRejectsInvalidPattern(t *testing.T) {
 		t.Fatalf("合法正则应通过：%v", err)
 	}
 }
+
+func TestRelationModelNormalizesMasterDetailType(t *testing.T) {
+	masterDetail := relationModel(1, 2, "masterDetail", &RelationInput{
+		TargetEntityID: 3,
+	})
+	if masterDetail.Type != "master_detail" {
+		t.Fatalf("masterDetail relation type = %q, want master_detail", masterDetail.Type)
+	}
+	lookup := relationModel(1, 2, "lookup", &RelationInput{
+		TargetEntityID: 3,
+	})
+	if lookup.Type != "lookup" {
+		t.Fatalf("lookup relation type = %q, want lookup", lookup.Type)
+	}
+	for name, value := range map[string]any{
+		"field_filters":  lookup.FieldFiltersJSON,
+		"display_fields": lookup.DisplayFieldsJSON,
+		"sort":           lookup.SortJSON,
+		"writeback":      lookup.WritebackJSON,
+	} {
+		if value == nil {
+			t.Fatalf("%s must default to a non-nil empty value", name)
+		}
+	}
+}

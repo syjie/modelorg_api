@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 	"modelorg-api/internal/service/entity"
 )
 
@@ -50,26 +51,27 @@ type FlowNodeDTO struct {
 
 // FlowDefinitionDTO 流程定义 DTO。
 type FlowDefinitionDTO struct {
-	ID           int64            `json:"id"`
-	Name         string           `json:"name"`
-	APIName      string           `json:"api_name"`
-	FormMode     string           `json:"form_mode"`
-	EntityID     int64            `json:"entity_id"`
-	Status       int              `json:"status"`
-	Version      int              `json:"version"`
-	GroupID      int64            `json:"group_id"`
-	Type         int              `json:"type"`
-	BgColor      string           `json:"bg_color"`
-	Icon         string           `json:"icon"`
-	Description  string           `json:"description"`
-	SettingsJSON map[string]any   `json:"settings_json,omitempty"`
-	FormJSON     JSONMap          `json:"form_json,omitempty"`
-	FillJSON     JSONMap          `json:"fill_json,omitempty"`
-	FlowJSON     []map[string]any `json:"flow_json,omitempty"`
-	CreateUID    int64            `json:"create_uid"`
-	UpdateUID    int64            `json:"update_uid"`
-	CreateTime   time.Time        `json:"create_time"`
-	UpdateTime   time.Time        `json:"update_time"`
+	PublishedVersionID *int64           `json:"published_version_id"`
+	ID                 int64            `json:"id"`
+	Name               string           `json:"name"`
+	APIName            string           `json:"api_name"`
+	FormMode           string           `json:"form_mode"`
+	EntityID           int64            `json:"entity_id"`
+	Status             int              `json:"status"`
+	Version            int              `json:"version"`
+	GroupID            int64            `json:"group_id"`
+	Type               int              `json:"type"`
+	BgColor            string           `json:"bg_color"`
+	Icon               string           `json:"icon"`
+	Description        string           `json:"description"`
+	SettingsJSON       map[string]any   `json:"settings_json,omitempty"`
+	FormJSON           JSONMap          `json:"form_json,omitempty"`
+	FillJSON           JSONMap          `json:"fill_json,omitempty"`
+	FlowJSON           []map[string]any `json:"flow_json,omitempty"`
+	CreateUID          int64            `json:"create_uid"`
+	UpdateUID          int64            `json:"update_uid"`
+	CreateTime         time.Time        `json:"create_time"`
+	UpdateTime         time.Time        `json:"update_time"`
 }
 
 // MarshalJSON 保证详情中的空 flow_json 输出为 []，而列表未填充时省略该字段。
@@ -114,14 +116,15 @@ type DefinitionCreateResult struct {
 
 // DefinitionDetail 流程定义详情。
 type DefinitionDetail struct {
-	Definition FlowDefinitionDTO    `json:"definition"`
-	FormJSON   JSONMap              `json:"form_json"`
-	FillJSON   JSONMap              `json:"fill_json"`
-	FlowJSON   []map[string]any     `json:"flow_json"`
-	Entity     *model.Entity        `json:"entity"`
-	Fields     []model.EntityField  `json:"fields"`
-	Nodes      []FlowNodeDTO        `json:"nodes"`
-	Layouts    []model.EntityLayout `json:"layouts"`
+	Definition FlowDefinitionDTO      `json:"definition"`
+	FormJSON   JSONMap                `json:"form_json"`
+	FillJSON   JSONMap                `json:"fill_json"`
+	FlowJSON   []map[string]any       `json:"flow_json"`
+	Entity     *model.Entity          `json:"entity"`
+	Fields     []model.EntityField    `json:"fields"`
+	Relations  []model.EntityRelation `json:"relations"`
+	Nodes      []FlowNodeDTO          `json:"nodes"`
+	Layouts    []model.EntityLayout   `json:"layouts"`
 }
 
 // PublishResult 流程发布结果。
@@ -170,24 +173,30 @@ type OfflineResult struct {
 
 // FlowInstanceDTO 流程实例 DTO。
 type FlowInstanceDTO struct {
-	ID              int64      `json:"id"`
-	FlowID          int64      `json:"flow_id"`
-	FlowName        string     `json:"flow_name"`
-	EntityID        int64      `json:"entity_id"`
-	RecordID        int64      `json:"record_id"`
-	Title           string     `json:"title"`
-	Status          int        `json:"status"`
-	CurrentNodeKey  string     `json:"current_node_key"`
-	CurrentNodeName string     `json:"current_node_name"`
-	ApplicantUID    int64      `json:"applicant_uid"`
-	ApplicantName   string     `json:"applicant_name"`
-	ApplicantDeptID int64      `json:"applicant_dept_id"`
-	Paused          bool       `json:"paused"`
-	PauseReason     string     `json:"pause_reason"`
-	Version         int        `json:"version"`
-	CreateTime      time.Time  `json:"create_time"`
-	UpdateTime      time.Time  `json:"update_time"`
-	FinishTime      *time.Time `json:"finish_time"`
+	ID                int64      `json:"id"`
+	FlowID            int64      `json:"flow_id"`
+	FlowVersionID     int64      `json:"flow_version_id"`
+	FlowName          string     `json:"flow_name"`
+	EntityID          int64      `json:"entity_id"`
+	RecordID          int64      `json:"record_id"`
+	ParentInstanceID  int64      `json:"parent_instance_id"`
+	ParentBranchID    int64      `json:"parent_branch_id"`
+	ParentExecutionID int64      `json:"parent_execution_id"`
+	NestingDepth      int        `json:"nesting_depth"`
+	Title             string     `json:"title"`
+	Status            int        `json:"status"`
+	CurrentNodeKey    string     `json:"current_node_key"`
+	CurrentNodeName   string     `json:"current_node_name"`
+	ApplicantUID      int64      `json:"applicant_uid"`
+	ApplicantName     string     `json:"applicant_name"`
+	ApplicantDeptID   int64      `json:"applicant_dept_id"`
+	Paused            bool       `json:"paused"`
+	PauseReason       string     `json:"pause_reason"`
+	PausedAt          *time.Time `json:"paused_at"`
+	Version           int        `json:"version"`
+	CreateTime        time.Time  `json:"create_time"`
+	UpdateTime        time.Time  `json:"update_time"`
+	FinishTime        *time.Time `json:"finish_time"`
 }
 
 // FlowTaskDTO 流程任务 DTO。
@@ -203,6 +212,7 @@ type FlowTaskDTO struct {
 	DueTime      *time.Time `json:"due_time"`
 	UrgedCount   int        `json:"urged_count"`
 	IsCurrent    bool       `json:"is_current"`
+	BranchID     int64      `json:"branch_id"`
 	HandleTime   *time.Time `json:"handle_time"`
 	CreateTime   time.Time  `json:"create_time"`
 	UpdateTime   time.Time  `json:"update_time"`
@@ -259,19 +269,25 @@ type FlowPermissions struct {
 
 // FlowInstanceDetail 流程实例详情聚合。
 type FlowInstanceDetail struct {
-	Instance     FlowInstanceDTO        `json:"instance"`
-	Flow         FlowDefinitionDTO      `json:"flow"`
-	Nodes        []FlowNodeDTO          `json:"nodes"`
-	Entity       *model.Entity          `json:"entity"`
-	Fields       []model.EntityField    `json:"fields"`
-	Relations    []model.EntityRelation `json:"relations"`
-	Record       map[string]any         `json:"record"`
-	Tasks        []FlowTaskDTO          `json:"tasks"`
-	Comments     []FlowCommentDTO       `json:"comments"`
-	Ccs          []FlowCcDTO            `json:"ccs"`
-	Logs         []FlowLogDTO           `json:"logs"`
-	CurrentTasks []FlowTaskDTO          `json:"current_tasks"`
-	Permissions  FlowPermissions        `json:"permissions"`
+	Instance       FlowInstanceDTO                `json:"instance"`
+	Flow           FlowDefinitionDTO              `json:"flow"`
+	Nodes          []FlowNodeDTO                  `json:"nodes"`
+	Entity         *model.Entity                  `json:"entity"`
+	Fields         []model.EntityField            `json:"fields"`
+	Relations      []model.EntityRelation         `json:"relations"`
+	Record         map[string]any                 `json:"record"`
+	Tasks          []FlowTaskDTO                  `json:"tasks"`
+	Comments       []FlowCommentDTO               `json:"comments"`
+	Ccs            []FlowCcDTO                    `json:"ccs"`
+	Logs           []FlowLogDTO                   `json:"logs"`
+	CurrentTasks   []FlowTaskDTO                  `json:"current_tasks"`
+	Branches       []model.FlowBranch             `json:"branches"`
+	ForkBatches    []model.FlowForkBatch          `json:"fork_batches"`
+	JoinArrivals   []model.FlowJoinArrival        `json:"join_arrivals"`
+	ActiveNodeKeys []string                       `json:"active_node_keys"`
+	NodeExecutions []model.FlowNodeExecution      `json:"node_executions"`
+	Permissions    FlowPermissions                `json:"permissions"`
+	MasterDetail   *entity.MasterDetailSaveResult `json:"master_detail,omitempty"`
 }
 
 // FlowInstancePage 流程实例分页结果。
@@ -337,12 +353,41 @@ type DefinitionListQuery struct {
 	AllowedIDs    []int64
 }
 
+// MasterDetailChanges 同时保留 details 字段是否出现，空数组不能被当作字段缺省。
+type MasterDetailChanges struct {
+	Present bool                        `json:"-"`
+	Items   []entity.MasterDetailChange `json:"items"`
+}
+
+// UnmarshalJSON 解析主从变更并记录字段确实出现。
+func (c *MasterDetailChanges) UnmarshalJSON(data []byte) error {
+	c.Present = true
+	c.Items = nil
+	return jsoncodec.Unmarshal(data, &c.Items)
+}
+
+// HasChanges 判断是否包含至少一个关系变更包。
+func (c MasterDetailChanges) HasChanges() bool {
+	return len(c.Items) > 0
+}
+
+// Values 返回底层关系变更列表。
+// 字段显式出现（包括 [] 或 null）时始终返回非 nil 切片，用于区分未携带。
+func (c MasterDetailChanges) Values() []entity.MasterDetailChange {
+	if c.Items == nil && c.Present {
+		return []entity.MasterDetailChange{}
+	}
+	return c.Items
+}
+
 // CreateInstanceInput 新建流程实例入参。
 type CreateInstanceInput struct {
-	RecordID int64          `json:"record_id"`
-	Data     map[string]any `json:"data"`
-	Title    string         `json:"title"`
-	Draft    bool           `json:"draft"`
+	RecordID  int64               `json:"record_id"`
+	Data      map[string]any      `json:"data"`
+	Details   MasterDetailChanges `json:"details"`
+	RequestID string              `json:"request_id"`
+	Title     string              `json:"title"`
+	Draft     bool                `json:"draft"`
 }
 
 // InstanceListQuery 流程实例列表查询。
@@ -357,8 +402,11 @@ type InstanceListQuery struct {
 
 // ApproveInput 审批通过入参。
 type ApproveInput struct {
-	Comment string         `json:"comment"`
-	Fields  map[string]any `json:"fields"`
+	Comment          string              `json:"comment"`
+	Fields           map[string]any      `json:"fields"`
+	Details          MasterDetailChanges `json:"details"`
+	RequestID        string              `json:"request_id"`
+	RecordUpdateTime any                 `json:"record_update_time,omitempty"`
 }
 
 // RejectInput 审批驳入参。
@@ -368,8 +416,11 @@ type RejectInput struct {
 
 // ResubmitInput 重提入参。
 type ResubmitInput struct {
-	Fields  map[string]any `json:"fields"`
-	Comment string         `json:"comment"`
+	Fields           map[string]any      `json:"fields"`
+	Details          MasterDetailChanges `json:"details"`
+	RequestID        string              `json:"request_id"`
+	Comment          string              `json:"comment"`
+	RecordUpdateTime any                 `json:"record_update_time,omitempty"`
 }
 
 // WithdrawInput 撤回入参。
@@ -479,23 +530,24 @@ func definitionDTOFromModel(d *model.FlowDefinition) FlowDefinitionDTO {
 		bgColor = "#1677ff"
 	}
 	return FlowDefinitionDTO{
-		ID:           d.ID,
-		Name:         d.Name,
-		APIName:      d.APIName,
-		FormMode:     d.FormMode,
-		EntityID:     d.EntityID,
-		Status:       d.Status,
-		Version:      d.Version,
-		GroupID:      d.GroupID,
-		Type:         kind,
-		BgColor:      bgColor,
-		Icon:         d.Icon,
-		Description:  d.Description,
-		SettingsJSON: d.SettingsJSON,
-		CreateUID:    d.CreateUID,
-		UpdateUID:    d.UpdateUID,
-		CreateTime:   d.CreateTime,
-		UpdateTime:   d.UpdateTime,
+		PublishedVersionID: d.PublishedVersionID,
+		ID:                 d.ID,
+		Name:               d.Name,
+		APIName:            d.APIName,
+		FormMode:           d.FormMode,
+		EntityID:           d.EntityID,
+		Status:             d.Status,
+		Version:            d.Version,
+		GroupID:            d.GroupID,
+		Type:               kind,
+		BgColor:            bgColor,
+		Icon:               d.Icon,
+		Description:        d.Description,
+		SettingsJSON:       d.SettingsJSON,
+		CreateUID:          d.CreateUID,
+		UpdateUID:          d.UpdateUID,
+		CreateTime:         d.CreateTime,
+		UpdateTime:         d.UpdateTime,
 	}
 }
 
@@ -503,6 +555,14 @@ func nodeDTOFromModel(n *model.FlowNode) (FlowNodeDTO, error) {
 	nodeTypeNum := n.NodeTypeNum
 	if nodeTypeNum == 0 {
 		nodeTypeNum = nodeTypeNumFromString(n.Type)
+	}
+	prop, err := sanitizeFlowNodeProperty(nodeTypeNum, n.NodePropertyJSON)
+	if err != nil {
+		return FlowNodeDTO{}, fmt.Errorf("节点 %s node_property_json 清洗失败: %w", n.NodeKey, err)
+	}
+	var edge map[string]any
+	if n.EdgeJSON != nil {
+		edge = sanitizeSensitiveFlowNodePropertyMap(n.EdgeJSON)
 	}
 	dto := FlowNodeDTO{
 		ID:               n.ID,
@@ -514,8 +574,8 @@ func nodeDTOFromModel(n *model.FlowNode) (FlowNodeDTO, error) {
 		Sort:             n.Sort,
 		ApproverType:     n.ApproverType,
 		ApproverIDsJSON:  n.ApproverIDsJSON,
-		NodePropertyJSON: n.NodePropertyJSON,
-		EdgeJSON:         n.EdgeJSON,
+		NodePropertyJSON: prop,
+		EdgeJSON:         edge,
 	}
 	if len(n.ConditionJSON) > 0 {
 		var c NodeCondition
@@ -539,6 +599,14 @@ func nodeModelFromDTO(dto FlowNodeDTO, flowID int64) (model.FlowNode, error) {
 	if nodeTypeNum == 0 {
 		nodeTypeNum = nodeTypeNumFromString(dto.Type)
 	}
+	prop, err := sanitizeFlowNodeProperty(nodeTypeNum, dto.NodePropertyJSON)
+	if err != nil {
+		return model.FlowNode{}, err
+	}
+	var edge map[string]any
+	if dto.EdgeJSON != nil {
+		edge = sanitizeSensitiveFlowNodePropertyMap(dto.EdgeJSON)
+	}
 	n := model.FlowNode{
 		FlowID:           flowID,
 		NodeKey:          dto.NodeKey,
@@ -548,8 +616,8 @@ func nodeModelFromDTO(dto FlowNodeDTO, flowID int64) (model.FlowNode, error) {
 		Sort:             dto.Sort,
 		ApproverType:     dto.ApproverType,
 		ApproverIDsJSON:  dto.ApproverIDsJSON,
-		NodePropertyJSON: dto.NodePropertyJSON,
-		EdgeJSON:         dto.EdgeJSON,
+		NodePropertyJSON: prop,
+		EdgeJSON:         edge,
 	}
 	if dto.ConditionJSON != nil {
 		m, err := encodeMap(dto.ConditionJSON)
@@ -574,7 +642,7 @@ func encodeMap(v any) (map[string]any, error) {
 		return nil, err
 	}
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -585,7 +653,7 @@ func decodeMap(m map[string]any, dst any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, dst)
+	return jsoncodec.Unmarshal(raw, dst)
 }
 
 // ComputePermissions 计算当前用户在实例上的可执行动作。
@@ -598,22 +666,25 @@ func ComputePermissions(inst *model.FlowInstance, nodes []FlowNodeDTO, tasks []m
 	}
 
 	hasCurrentTask := false
+	currentTaskNodeKey := inst.CurrentNodeKey
 	for _, t := range tasks {
 		if t.InstanceID != inst.ID {
 			continue
 		}
-		if t.Version != inst.Version || t.NodeKey != inst.CurrentNodeKey {
+		if t.Version != inst.Version ||
+			(t.BranchID == 0 && t.NodeKey != inst.CurrentNodeKey) {
 			continue
 		}
 		if t.AssigneeUID == uid && t.IsCurrent && t.Status == model.FlowTaskStatusPending {
 			hasCurrentTask = true
+			currentTaskNodeKey = t.NodeKey
 			break
 		}
 	}
 	canHandle := hasCurrentTask && inst.Status == model.FlowInstanceStatusRunning && !inst.Paused
 	p.CanHandle = canHandle
-	p.CanApprove = canHandle
-	p.CanReject = canHandle && nodeAllowsReject(nodes, inst.CurrentNodeKey)
+	p.CanApprove = canHandle && !isHandleNode(nodes, currentTaskNodeKey)
+	p.CanReject = canHandle && nodeAllowsReject(nodes, currentTaskNodeKey)
 
 	if inst.Status == model.FlowInstanceStatusRunning || inst.Status == model.FlowInstanceStatusRejected {
 		p.CanWithdraw = canManage
@@ -650,10 +721,22 @@ func CanViewInstance(inst *model.FlowInstance, tasks []model.FlowTask, ccs []mod
 	return false
 }
 
+func isHandleNode(nodes []FlowNodeDTO, nodeKey string) bool {
+	for _, node := range nodes {
+		if node.NodeKey == nodeKey {
+			return node.Type == model.FlowNodeTypeHandle
+		}
+	}
+	return false
+}
+
 func nodeAllowsReject(nodes []FlowNodeDTO, nodeKey string) bool {
 	for _, n := range nodes {
 		if n.NodeKey != nodeKey {
 			continue
+		}
+		if n.Type == model.FlowNodeTypeHandle {
+			return false
 		}
 		if n.SettingsJSON != nil && n.SettingsJSON.AllowReject != nil {
 			return *n.SettingsJSON.AllowReject

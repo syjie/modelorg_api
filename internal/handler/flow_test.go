@@ -47,6 +47,11 @@ func TestFlowErrCode(t *testing.T) {
 		{name: "dept leader", err: workflow.ErrDeptLeaderNotFound, want: 409},
 		{name: "flow loop", err: workflow.ErrFlowLoop, want: 409},
 		{name: "version conflict", err: entity.ErrVersionConflict, want: 409},
+		{name: "detail ownership", err: entity.ErrMasterDetailOwnership, want: 409},
+		{name: "idempotency conflict", err: entity.ErrMasterDetailIdempotency, want: 409},
+		{name: "flow request conflict", err: workflow.ErrInstanceRequestConflict, want: 409},
+		{name: "flow action request conflict", err: workflow.ErrActionRequestConflict, want: 409},
+		{name: "entity unique conflict", err: entity.ErrUniqueConflict, want: 409},
 		{name: "entity type immutable", err: entity.ErrTypeImmutable, want: 409},
 		{name: "entity field name immutable", err: entity.ErrFieldNameImmutable, want: 409},
 		{name: "entity not published", err: entity.ErrEntityNotPublished, want: 409},
@@ -77,15 +82,31 @@ func TestRegisterFlowRoutes(t *testing.T) {
 
 	want := []string{
 		"POST /api/v1/admin/flows/reconcile",
+		"GET /api/v1/admin/flows/templates",
+		"GET /api/v1/admin/flows/templates/:id",
+		"POST /api/v1/admin/flows/templates",
+		"POST /api/v1/admin/flows/templates/:id/copy",
+		"PUT /api/v1/admin/flows/templates/:id",
 		"POST /api/v1/admin/flows/definitions",
 		"GET /api/v1/admin/flows/definitions",
 		"GET /api/v1/admin/flows/definitions/:id",
 		"GET /api/v1/admin/flows/definitions/:id/versions",
+		"GET /api/v1/admin/flows/definitions/:id/draft",
+		"POST /api/v1/admin/flows/definitions/:id/draft/open",
+		"PUT /api/v1/admin/flows/definitions/:id/draft",
+		"POST /api/v1/admin/flows/definitions/:id/compare",
+		"POST /api/v1/admin/flows/definitions/:id/publish-preview",
+		"POST /api/v1/admin/flows/definitions/:id/versions/:versionId/restore-draft",
 		"GET /api/v1/admin/flows/definitions/:id/versions/:versionId",
 		"POST /api/v1/admin/flows/definitions/:id/versions/:versionId/rollback",
 		"PUT /api/v1/admin/flows/definitions/:id",
 		"PUT /api/v1/admin/flows/definitions/:id/design",
 		"PUT /api/v1/admin/flows/definitions/:id/nodes",
+		"POST /api/v1/admin/flows/definitions/:id/validate",
+		"POST /api/v1/admin/flows/definitions/:id/preview",
+		"POST /api/v1/admin/flows/definitions/:id/preview/lookup",
+		"POST /api/v1/admin/flows/definitions/:id/simulate",
+		"POST /api/v1/admin/flows/definitions/:id/formulas/evaluate",
 		"POST /api/v1/admin/flows/definitions/:id/publish",
 		"POST /api/v1/admin/flows/definitions/:id/offline",
 		"POST /api/v1/flow/reconcile",
@@ -98,6 +119,8 @@ func TestRegisterFlowRoutes(t *testing.T) {
 		"PUT /api/v1/flow/definitions/:id",
 		"PUT /api/v1/flow/definitions/:id/design",
 		"PUT /api/v1/flow/definitions/:id/nodes",
+		"POST /api/v1/flow/definitions/:id/validate",
+		"POST /api/v1/flow/definitions/:id/preview",
 		"POST /api/v1/flow/definitions/:id/publish",
 		"POST /api/v1/flow/definitions/:id/offline",
 		"POST /api/v1/flow/definitions/:id/instances",
@@ -110,6 +133,7 @@ func TestRegisterFlowRoutes(t *testing.T) {
 		"POST /api/v1/flow/instances/:id/withdraw",
 		"POST /api/v1/flow/instances/:id/pause",
 		"POST /api/v1/flow/instances/:id/resume",
+		"POST /api/v1/flow/instances/:id/executions/:executionId/retry",
 		"POST /api/v1/flow/instances/:id/urge",
 		"POST /api/v1/flow/instances/:id/close",
 		"POST /api/v1/flow/instances/:id/comments",
@@ -127,6 +151,57 @@ func TestRegisterFlowRoutes(t *testing.T) {
 		if !got[key] {
 			t.Fatalf("missing route %s", key)
 		}
+	}
+}
+
+func TestFlowDefinitionSimulateRejectsInvalidPathAndBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("/api/v1")
+	group.Use(func(c *gin.Context) {
+		c.Set(middleware.CtxUID, int64(1))
+		c.Set(middleware.CtxIsSuper, true)
+		c.Next()
+	})
+	RegisterFlowAdminRoutes(group.Group("/admin/flows"), nil)
+
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "invalid path id",
+			path: "/api/v1/admin/flows/definitions/bad/simulate",
+			body: "{}",
+		},
+		{
+			name: "invalid json",
+			path: "/api/v1/admin/flows/definitions/1/simulate",
+			body: "{",
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(
+				http.MethodPost, test.path, strings.NewReader(test.body),
+			)
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("http status = %d, want 200", recorder.Code)
+			}
+			var response flowTestResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("response = %q: %v", recorder.Body.String(), err)
+			}
+			if response.Code != 400 || response.Msg == "" {
+				t.Fatalf("response = %+v", response)
+			}
+			if string(response.Data) != "null" {
+				t.Fatalf("data = %s, want null", string(response.Data))
+			}
+		})
 	}
 }
 

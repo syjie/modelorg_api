@@ -440,7 +440,8 @@ func loadAllMenus(db *gorm.DB) ([]model.Menu, error) {
 
 func loadUserGrantedMenuIDs(db *gorm.DB, uid int64) ([]int64, error) {
 	var roleIDs []int64
-	if err := db.Model(&model.Role{}).
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.Role{}).
 		Joins("JOIN ya_user_role ON ya_user_role.role_id = ya_role.id").
 		Where("ya_user_role.user_id = ? AND ya_role.status = ?", uid, statusEnabled).
 		Pluck("ya_role.id", &roleIDs).Error; err != nil {
@@ -450,7 +451,8 @@ func loadUserGrantedMenuIDs(db *gorm.DB, uid int64) ([]int64, error) {
 		return []int64{}, nil
 	}
 	menuIDs := make([]int64, 0)
-	if err := db.Model(&model.RoleMenu{}).
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.RoleMenu{}).
 		Where("role_id IN ?", roleIDs).
 		Pluck("menu_id", &menuIDs).Error; err != nil {
 		return nil, err

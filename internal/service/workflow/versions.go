@@ -13,6 +13,11 @@ func createDefinitionVersionTx(tx *gorm.DB, flowID, uid int64, source string, so
 	if err != nil {
 		return err
 	}
+	return saveVersionSnapshotTx(tx, detail, uid, source, sourceVersionNo)
+}
+
+func saveVersionSnapshotTx(tx *gorm.DB, detail *DefinitionDetail, uid int64, source string, sourceVersionNo int) error {
+	flowID := detail.Definition.ID
 	nextVersionNo := 1
 	var latest model.FlowDesignVersion
 	result := tx.Where("flow_id = ?", flowID).Order("version_no desc").Limit(1).Find(&latest)
@@ -48,7 +53,23 @@ func createDefinitionVersionTx(tx *gorm.DB, flowID, uid int64, source string, so
 		FlowJSON:        []map[string]any(detail.FlowJSON),
 		CreateUID:       uid,
 	}
-	return tx.Create(&version).Error
+	if err := tx.Create(&version).Error; err != nil {
+		return err
+	}
+	if source != model.FlowDesignVersionSourcePublish {
+		return nil
+	}
+	if err := tx.Model(&model.FlowDefinition{}).Where("id = ?", flowID).
+		UpdateColumn("published_version_id", version.ID).Error; err != nil {
+		return err
+	}
+	var oldID int64
+	if detail.Definition.PublishedVersionID != nil {
+		oldID = *detail.Definition.PublishedVersionID
+	}
+	return auditUpdateTx(tx, model.FlowDefinition{}.TableName(), flowID, uid, []fieldChange{
+		fieldChangeOf("published_version_id", oldID, version.ID),
+	})
 }
 
 // ListDefinitionVersions 分页查询流程设计版本历史。
@@ -140,7 +161,7 @@ func GetDefinitionVersion(db *gorm.DB, flowID, versionID int64) (*DefinitionVers
 		SettingsJSON:         JSONMap(nonNilMap(row.SettingsJSON)),
 		FormJSON:             JSONMap(nonNilMap(row.FormJSON)),
 		FillJSON:             JSONMap(nonNilMap(row.FillJSON)),
-		FlowJSON:             JSONList(nonNilFlowJSON(row.FlowJSON)),
+		FlowJSON:             JSONList(normalizeFlowJSONForOutput(nonNilFlowJSON(row.FlowJSON))),
 	}
 	return &detail, nil
 }

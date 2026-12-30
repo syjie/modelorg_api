@@ -8,6 +8,7 @@ import (
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -55,12 +56,12 @@ func valueText(v any) string {
 		}
 		return "false"
 	case time.Time:
-		return x.Format(time.RFC3339)
+		return x.Format(time.RFC3339Nano)
 	case *time.Time:
 		if x == nil {
 			return ""
 		}
-		return x.Format(time.RFC3339)
+		return x.Format(time.RFC3339Nano)
 	default:
 		raw, err := json.Marshal(x)
 		if err == nil {
@@ -85,6 +86,7 @@ func appendLogTx(tx *gorm.DB, instanceID int64, action, nodeKey string, uid int6
 		NodeKey:    nodeKey,
 		UID:        uid,
 		Content:    content,
+		CreateTime: apptime.FromDB(tx),
 	}).Error
 }
 
@@ -106,6 +108,7 @@ func notifyFlowMessageTx(
 		ReceiverUID: receiverUID,
 		BizType:     "flow_instance",
 		BizID:       instanceID,
+		CreateTime:  apptime.FromDB(tx),
 	}).Error
 }
 
@@ -117,6 +120,7 @@ func appendCommentTx(tx *gorm.DB, instanceID, taskID int64, nodeKey string, uid 
 		UID:        uid,
 		Action:     action,
 		Content:    content,
+		CreateTime: apptime.FromDB(tx),
 	}
 	if err := tx.Create(comment).Error; err != nil {
 		return nil, err
@@ -129,7 +133,8 @@ func appendCommentTx(tx *gorm.DB, instanceID, taskID int64, nodeKey string, uid 
 
 func loadDefinitionByID(db *gorm.DB, id int64) (*model.FlowDefinition, error) {
 	var def model.FlowDefinition
-	if err := db.First(&def, id).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		First(&def, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrDefinitionNotFound
 		}
@@ -140,7 +145,9 @@ func loadDefinitionByID(db *gorm.DB, id int64) (*model.FlowDefinition, error) {
 
 func lockDefinitionByID(tx *gorm.DB, id int64) (*model.FlowDefinition, error) {
 	var def model.FlowDefinition
-	if err := tx.Clauses(lockForUpdate()).First(&def, id).Error; err != nil {
+	if err := tx.Session(&gorm.Session{NewDB: true}).
+		Clauses(lockForUpdate()).
+		First(&def, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrDefinitionNotFound
 		}
@@ -150,8 +157,49 @@ func lockDefinitionByID(tx *gorm.DB, id int64) (*model.FlowDefinition, error) {
 }
 
 func lockInstanceByID(tx *gorm.DB, id int64) (*model.FlowInstance, error) {
+	instanceIDs := []int64{id}
+	currentID := id
+	for currentID > 0 {
+		var relation struct {
+			ID               int64
+			ParentInstanceID int64
+		}
+		err := tx.Session(&gorm.Session{NewDB: true}).
+			Model(&model.FlowInstance{}).
+			Select("id", "parent_instance_id").
+			Where("id = ?", currentID).
+			Take(&relation).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrInstanceNotFound
+			}
+			return nil, err
+		}
+		if relation.ParentInstanceID <= 0 {
+			break
+		}
+		currentID = relation.ParentInstanceID
+		instanceIDs = append(instanceIDs, currentID)
+	}
+	for index := len(instanceIDs) - 1; index >= 0; index-- {
+		var locked struct {
+			ID int64
+		}
+		if err := tx.Session(&gorm.Session{NewDB: true}).
+			Clauses(lockForUpdate()).
+			Model(&model.FlowInstance{}).
+			Select("id").
+			Where("id = ?", instanceIDs[index]).
+			Take(&locked).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrInstanceNotFound
+			}
+			return nil, err
+		}
+	}
 	var inst model.FlowInstance
-	if err := tx.Clauses(lockForUpdate()).First(&inst, id).Error; err != nil {
+	if err := tx.Session(&gorm.Session{NewDB: true}).
+		First(&inst, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrInstanceNotFound
 		}
@@ -162,7 +210,10 @@ func lockInstanceByID(tx *gorm.DB, id int64) (*model.FlowInstance, error) {
 
 func loadFlowNodes(db *gorm.DB, flowID int64) ([]FlowNodeDTO, error) {
 	var rows []model.FlowNode
-	if err := db.Where("flow_id = ?", flowID).Order("sort asc, id asc").Find(&rows).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Where("flow_id = ?", flowID).
+		Order("sort asc, id asc").
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]FlowNodeDTO, 0, len(rows))
@@ -176,7 +227,7 @@ func loadFlowNodes(db *gorm.DB, flowID int64) ([]FlowNodeDTO, error) {
 	return out, nil
 }
 
-func normalizeNodes(nodes []FlowNodeDTO) []FlowNodeDTO {
+func normalizeNodes(nodes []FlowNodeDTO) ([]FlowNodeDTO, error) {
 	out := make([]FlowNodeDTO, len(nodes))
 	for i, n := range nodes {
 		out[i] = n
@@ -201,8 +252,20 @@ func normalizeNodes(nodes []FlowNodeDTO) []FlowNodeDTO {
 			copy(ids, n.ApproverIDsJSON)
 			out[i].ApproverIDsJSON = ids
 		}
+		if n.EdgeJSON != nil {
+			out[i].EdgeJSON = sanitizeSensitiveFlowNodePropertyMap(n.EdgeJSON)
+		}
+		nodeTypeNum := out[i].NodeTypeNum
+		if nodeTypeNum == 0 {
+			nodeTypeNum = nodeTypeNumFromString(out[i].Type)
+		}
+		prop, err := sanitizeFlowNodeProperty(nodeTypeNum, n.NodePropertyJSON)
+		if err != nil {
+			return nil, err
+		}
+		out[i].NodePropertyJSON = prop
 	}
-	return out
+	return out, nil
 }
 
 func requireDefinitionManage(def *model.FlowDefinition, actor Actor) error {

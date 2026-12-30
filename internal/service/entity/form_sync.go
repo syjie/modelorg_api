@@ -34,16 +34,28 @@ type FieldSyncSpec struct {
 // SyncFields 将表单字段列表同步到实体元数据与物理列。
 // 规则：新增字段落库并加列；同名停用字段复用并恢复；移除字段只停用不删列。
 func SyncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec) error {
-	return syncFields(db, uid, entityID, specs, true)
+	return syncFields(db, uid, entityID, specs, true, false)
 }
 
 // SyncReferenceFields 同步引用实体表单字段：只更新已有启用字段，不新增或停用物理列。
 func SyncReferenceFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec) error {
-	return syncFields(db, uid, entityID, specs, false)
+	return syncFields(db, uid, entityID, specs, false, false)
 }
 
-func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSchemaChanges bool) error {
+// ValidateFlowBindings 仅检查流程字段与已存在的实体列是否兼容。
+func ValidateFlowBindings(db *gorm.DB, entityID int64, specs []FieldSyncSpec) error {
+	return syncFields(db, 0, entityID, specs, false, true)
+}
+
+func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSchemaChanges, validateOnly bool) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		lock := lockLiveDesignWrite
+		if !allowSchemaChanges {
+			lock = LockEntityDesign
+		}
+		if err := lock(tx, entityID); err != nil {
+			return err
+		}
 		var e model.Entity
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&e, entityID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -95,15 +107,49 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 				if old.Type != typ {
 					return fmt.Errorf("%w：字段 %s 类型不可由 %s 改为 %s", ErrTypeImmutable, field, old.Type, typ)
 				}
+				if (validateOnly || e.PublishedVersionID != nil) && propsBool(old.PropsJSON, "multiple") != propsBool(spec.PropsJSON, "multiple") {
+					return fmt.Errorf("%w：字段 %s 多值模式不一致", ErrTypeImmutable, field)
+				}
 			}
 			if !exists {
 				newCount++
 			}
 			if typ == "lookup" || typ == "masterDetail" {
-				if err := validateSyncRelation(tx, entityID, spec.Relation); err != nil {
+				excludeID := int64(0)
+				var existingField *model.EntityField
+				if exists {
+					var relation model.EntityRelation
+					findErr := tx.Select("id", "target_entity_id").
+						Where("entity_id = ? AND field_id = ?", entityID, old.ID).
+						First(&relation).Error
+					if findErr == nil {
+						if !allowSchemaChanges && (validateOnly || e.PublishedVersionID != nil) && spec.Relation != nil && spec.Relation.TargetEntityID != 0 && spec.Relation.TargetEntityID != relation.TargetEntityID {
+							return fmt.Errorf("%w：字段 %s 关联目标不一致", ErrTypeImmutable, field)
+						}
+						excludeID = relation.ID
+						existingField = &old
+					} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+						return findErr
+					}
+				}
+				effectiveRelation, err := EffectiveSyncRelation(
+					tx, entityID, existingField, spec.Relation, typ,
+				)
+				if err != nil {
+					return err
+				}
+				if err := validateSyncRelation(
+					tx, entityID, typ, effectiveRelation, excludeID,
+				); err != nil {
 					return fmt.Errorf("字段 %s：%w", field, err)
 				}
 			}
+		}
+		if err := validateSyncRelationsDesign(tx, entityID, specs); err != nil {
+			return err
+		}
+		if validateOnly || !allowSchemaChanges && e.PublishedVersionID != nil {
+			return nil
 		}
 		if allowSchemaChanges && len(existing)+newCount > maxFieldCount-defaultFieldCount {
 			return ErrFieldCountExceeded
@@ -114,8 +160,44 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 			label := strings.TrimSpace(spec.Label)
 			typ := strings.TrimSpace(spec.Type)
 			old, exists := byField[field]
+			var existingField *model.EntityField
 			if exists {
-				if err := syncExistingField(tx, &e, uid, &old, spec, typ, label); err != nil {
+				existingField = &old
+			}
+			effectiveRelation, err := EffectiveSyncRelation(
+				tx, entityID, existingField, spec.Relation, typ,
+			)
+			if err != nil {
+				return err
+			}
+			if typ == "masterDetail" && spec.Relation != nil && spec.Relation.TargetEntityID > 0 {
+				excludeID := int64(0)
+				if exists {
+					var relation model.EntityRelation
+					findErr := tx.Select("id").
+						Where("entity_id = ? AND field_id = ?", entityID, old.ID).
+						First(&relation).Error
+					if findErr == nil {
+						excludeID = relation.ID
+					} else if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+						return findErr
+					}
+				}
+				if err := ValidateMasterDetailConfig(
+					tx,
+					entityID,
+					effectiveRelation.TargetEntityID,
+					excludeID,
+					effectiveRelation.SubtableJSON,
+				); err != nil {
+					return fmt.Errorf("字段 %s：%w", field, err)
+				}
+			}
+			if exists {
+				spec.Relation = effectiveRelation
+				if err := syncExistingField(
+					tx, &e, uid, &old, spec, typ, label,
+				); err != nil {
 					return err
 				}
 				byField[field] = old
@@ -137,6 +219,28 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 				Status:        model.FieldStatusEnabled,
 				CreateUID:     uid,
 				UpdateUID:     uid,
+			}
+			var candidateRelation *model.EntityRelation
+			if (f.Type == "lookup" || f.Type == "masterDetail") &&
+				effectiveRelation != nil && effectiveRelation.TargetEntityID > 0 {
+				candidateRelation = relationModel(
+					entityID, f.ID, f.Type, effectiveRelation,
+				)
+			}
+			detail, err := GetEntity(tx, entityID)
+			if err != nil {
+				return err
+			}
+			detail = entityDetailWithFieldCandidate(
+				detail, *f, candidateRelation,
+			)
+			if err := validateFieldAggregateCandidate(
+				tx, detail, *f,
+			); err != nil {
+				return err
+			}
+			if err := ensureAggregateSourceCompatible(tx, f); err != nil {
+				return err
 			}
 			if e.Status == model.EntityStatusPublished {
 				if err := acquirePublishLock(tx, entityID); err != nil {
@@ -160,7 +264,7 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 					return err
 				}
 			}
-			if err := audit.Record(tx, model.EntityField{}.TableName(), f.ID, model.LogEventAdd, "field", "", f.Field, uid); err != nil {
+			if err := recordFieldAudit(tx, model.LogEventAdd, nil, f, uid); err != nil {
 				return err
 			}
 		}
@@ -169,6 +273,9 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 			for _, old := range byField {
 				if _, keep := seen[old.Field]; keep || old.IsSystem || old.Status == model.FieldStatusDisabled {
 					continue
+				}
+				if err := ensureFieldDisableAllowed(tx, &old); err != nil {
+					return err
 				}
 				if err := tx.Model(&model.EntityField{}).Where("id = ?", old.ID).Updates(map[string]any{
 					"status":      model.FieldStatusDisabled,
@@ -183,11 +290,91 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 				}
 			}
 		}
+		if err := validateEntityDesignWrite(tx, entityID); err != nil {
+			return err
+		}
+		detail, err := GetEntity(tx, entityID)
+		if err != nil {
+			return err
+		}
+		for _, issue := range ValidateEntityFormulaSet(detail, nil) {
+			if !strings.HasPrefix(issue.Rule, "relation.writeback_") {
+				continue
+			}
+			return fmt.Errorf("%w：%s", ErrValidateFailed, issue.Message)
+		}
 		return nil
 	})
 }
 
-func validateSyncRelation(tx *gorm.DB, entityID int64, rel *RelationInput) error {
+func validateSyncRelationsDesign(
+	tx *gorm.DB,
+	entityID int64,
+	specs []FieldSyncSpec,
+) error {
+	detail, err := GetEntity(tx, entityID)
+	if err != nil {
+		return err
+	}
+	relations := append([]model.EntityRelation{}, detail.Relations...)
+	for index, spec := range specs {
+		typ := strings.TrimSpace(spec.Type)
+		if typ != "lookup" && typ != "masterDetail" {
+			continue
+		}
+		field := strings.TrimSpace(spec.Field)
+		var existingField *model.EntityField
+		for fieldIndex := range detail.Fields {
+			if detail.Fields[fieldIndex].Field == field {
+				existingField = &detail.Fields[fieldIndex]
+				break
+			}
+		}
+		effective, err := EffectiveSyncRelation(
+			tx, entityID, existingField, spec.Relation, typ,
+		)
+		if err != nil {
+			return err
+		}
+		fieldID := -int64(index + 1)
+		if existingField != nil {
+			fieldID = existingField.ID
+		}
+		relation := relationModel(entityID, fieldID, typ, effective)
+		relation.ID = -int64(index + 1)
+		replaced := false
+		for relationIndex := range relations {
+			if relations[relationIndex].FieldID != fieldID {
+				continue
+			}
+			relation.ID = relations[relationIndex].ID
+			relations[relationIndex] = *relation
+			replaced = true
+			break
+		}
+		if !replaced {
+			relations = append(relations, *relation)
+		}
+	}
+	result, err := ValidateEntityDesign(tx, entityID, &EntityDesignCandidate{
+		Relations: &relations,
+	})
+	if err != nil {
+		return err
+	}
+	if !result.Valid {
+		return designValidationError(ErrValidateFailed, result)
+	}
+	return nil
+}
+
+func validateSyncRelation(
+	tx *gorm.DB,
+	entityID int64,
+	fieldType string,
+	rel *RelationInput,
+	excludeRelationID int64,
+) error {
 	if rel == nil || rel.TargetEntityID <= 0 {
 		return ErrRelationRequired
 	}
@@ -201,7 +388,43 @@ func validateSyncRelation(tx *gorm.DB, entityID int64, rel *RelationInput) error
 	if rel.TargetEntityID == entityID {
 		return ErrSelfRelation
 	}
+	if fieldType == "masterDetail" {
+		return ValidateMasterDetailConfig(
+			tx,
+			entityID,
+			rel.TargetEntityID,
+			excludeRelationID,
+			rel.SubtableJSON,
+		)
+	}
 	return nil
+}
+
+// EffectiveSyncRelation 在设计检查和同步时复用省略的既有子表配置。
+func EffectiveSyncRelation(
+	tx *gorm.DB,
+	entityID int64,
+	old *model.EntityField,
+	relation *RelationInput,
+	fieldType string,
+) (*RelationInput, error) {
+	if relation == nil || fieldType != "masterDetail" ||
+		relation.SubtableJSON != nil || old == nil {
+		return relation, nil
+	}
+	var existing model.EntityRelation
+	err := tx.Where(
+		"entity_id = ? AND field_id = ?", entityID, old.ID,
+	).Take(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return relation, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	copied := *relation
+	copied.SubtableJSON = cloneMap(existing.SubtableJSON)
+	return &copied, nil
 }
 
 func syncExistingField(
@@ -228,6 +451,50 @@ func syncExistingField(
 	}
 	if e.Status == model.EntityStatusPublished && ColumnSignature(old) != ColumnSignature(&prospective) {
 		return fmt.Errorf("%w：字段 %s 的列签名发生变化", ErrTypeImmutable, old.Field)
+	}
+	var prospectiveRelation *model.EntityRelation
+	if spec.Relation != nil && (typ == "lookup" || typ == "masterDetail") {
+		prospectiveRelation = relationModel(
+			old.EntityID, old.ID, typ, spec.Relation,
+		)
+	}
+	detail, err := GetEntity(tx, old.EntityID)
+	if err != nil {
+		return err
+	}
+	detail = entityDetailWithFieldCandidate(
+		detail, prospective, prospectiveRelation,
+	)
+	if err := validateFieldAggregateCandidate(
+		tx, detail, prospective,
+	); err != nil {
+		return err
+	}
+	if err := ensureAggregateSourceCompatible(tx, &prospective); err != nil {
+		return err
+	}
+	if old.Type == "masterDetail" || typ == "masterDetail" {
+		var existing model.EntityRelation
+		findErr := tx.Where(
+			"field_id = ? AND entity_id = ?",
+			old.ID, old.EntityID,
+		).Take(&existing).Error
+		switch {
+		case findErr == nil:
+			changed :=
+				normalizeRelationType(existing.Type) !=
+					normalizeRelationType(typ) ||
+					(spec.Relation != nil &&
+						existing.TargetEntityID != spec.Relation.TargetEntityID)
+			if changed && old.Type == "masterDetail" {
+				if err := ensureFieldRelationChangeAllowed(tx, old); err != nil {
+					return err
+				}
+			}
+		case errors.Is(findErr, gorm.ErrRecordNotFound):
+		default:
+			return findErr
+		}
 	}
 
 	defaultSource := spec.DefaultSource
@@ -261,7 +528,7 @@ func syncExistingField(
 		relModel := relationModel(old.EntityID, old.ID, typ, spec.Relation)
 		if err == nil {
 			relUpdates := map[string]any{
-				"type":                  typ,
+				"type":                  relModel.Type,
 				"target_entity_id":      relModel.TargetEntityID,
 				"relation_name":         relModel.RelationName,
 				"inverse_relation_name": relModel.InverseRelationName,
@@ -275,7 +542,13 @@ func syncExistingField(
 			if err := jsonbAssign(relUpdates, "display_fields_json", relModel.DisplayFieldsJSON); err != nil {
 				return err
 			}
-			if err := jsonbAssign(relUpdates, "writeback_json", relModel.WritebackJSON); err != nil {
+			if err := jsonbAssign(relUpdates, "subtable_json", relModel.SubtableJSON); err != nil {
+				return err
+			}
+			writeback := mergeRelationWriteback(
+				rel.WritebackJSON, relModel.WritebackJSON,
+			)
+			if err := jsonbAssign(relUpdates, "writeback_json", writeback); err != nil {
 				return err
 			}
 			if err := tx.Model(&model.EntityRelation{}).Where("id = ?", rel.ID).Updates(relUpdates).Error; err != nil {
@@ -289,15 +562,17 @@ func syncExistingField(
 			return err
 		}
 	}
-	if err := audit.Record(tx, model.EntityField{}.TableName(), old.ID, model.LogEventUpdate,
-		"field", old.Label, label, uid); err != nil {
+	next := *old
+	next.Type = typ
+	next.Label = label
+	next.ValidateJSON = spec.ValidateJSON
+	next.OptionsJSON = spec.OptionsJSON
+	next.PropsJSON = spec.PropsJSON
+	next.DefaultSource = defaultSource
+	next.Sort = spec.Sort
+	next.Status = model.FieldStatusEnabled
+	if err := recordFieldAudit(tx, model.LogEventUpdate, old, &next, uid); err != nil {
 		return err
-	}
-	if old.Status != model.FieldStatusEnabled {
-		if err := audit.Record(tx, model.EntityField{}.TableName(), old.ID, model.LogEventUpdate,
-			"status", fmt.Sprintf("%d", old.Status), fmt.Sprintf("%d", model.FieldStatusEnabled), uid); err != nil {
-			return err
-		}
 	}
 	old.Type = typ
 	old.Label = label
@@ -308,4 +583,23 @@ func syncExistingField(
 	old.Sort = spec.Sort
 	old.Status = model.FieldStatusEnabled
 	return nil
+}
+
+func mergeRelationWriteback(
+	existing, incoming map[string]any,
+) map[string]any {
+	if len(incoming) == 0 {
+		return existing
+	}
+	if len(existing) == 0 {
+		return incoming
+	}
+	merged := make(map[string]any, len(existing)+len(incoming))
+	for key, value := range existing {
+		merged[key] = value
+	}
+	for key, value := range incoming {
+		merged[key] = value
+	}
+	return merged
 }

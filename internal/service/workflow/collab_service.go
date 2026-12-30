@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 
 	"gorm.io/gorm"
 )
@@ -19,6 +19,7 @@ func AddComment(db *gorm.DB, actor Actor, instanceID int64, in CommentInput) (*F
 	}
 	var dto *FlowCommentDTO
 	err := db.Transaction(func(tx *gorm.DB) error {
+		tx = apptime.WithDB(tx, apptime.FromDB(tx))
 		inst, err := loadInstanceByID(tx, instanceID)
 		if err != nil {
 			return err
@@ -70,6 +71,7 @@ func TransferTask(db *gorm.DB, actor Actor, instanceID int64, in TransferInput) 
 		return nil, ErrTransferTargetInvalid
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
+		tx = apptime.WithDB(tx, apptime.FromDB(tx))
 		inst, err := lockInstanceByID(tx, instanceID)
 		if err != nil {
 			return err
@@ -91,7 +93,7 @@ func TransferTask(db *gorm.DB, actor Actor, instanceID int64, in TransferInput) 
 			}
 			return err
 		}
-		now := time.Now()
+		now := apptime.FromDB(tx)
 		if err := updateTaskTx(tx, actor, task, map[string]any{
 			"status":      model.FlowTaskStatusTransferred,
 			"comment":     in.Comment,
@@ -114,6 +116,9 @@ func TransferTask(db *gorm.DB, actor Actor, instanceID int64, in TransferInput) 
 			IsCurrent:   true,
 			DueTime:     task.DueTime,
 			Version:     inst.Version,
+			BranchID:    task.BranchID,
+			CreateTime:  now,
+			UpdateTime:  now,
 		}
 		if err := tx.Create(&newTask).Error; err != nil {
 			return err
@@ -135,6 +140,7 @@ func TransferTask(db *gorm.DB, actor Actor, instanceID int64, in TransferInput) 
 // ReadCc 标记抄送已读（幂等）。
 func ReadCc(db *gorm.DB, actor Actor, instanceID, ccID int64) (*CcReadResult, error) {
 	err := db.Transaction(func(tx *gorm.DB) error {
+		tx = apptime.WithDB(tx, apptime.FromDB(tx))
 		if _, err := loadInstanceByID(tx, instanceID); err != nil {
 			return err
 		}
@@ -151,7 +157,7 @@ func ReadCc(db *gorm.DB, actor Actor, instanceID, ccID int64) (*CcReadResult, er
 		if cc.IsRead {
 			return nil
 		}
-		now := time.Now()
+		now := apptime.FromDB(tx)
 		if err := tx.Model(&model.FlowCc{}).Where("id = ?", cc.ID).Updates(map[string]any{
 			"is_read":   true,
 			"read_time": now,

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"modelorg-api/internal/audit"
+	"modelorg-api/internal/design"
 	"modelorg-api/internal/model"
 	"modelorg-api/internal/service/entity"
 
@@ -88,7 +89,10 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 		if len(legacyNodes) == 0 {
 			legacyNodes = DefaultNodes(actor.UID)
 		}
-		legacyNodes = normalizeNodes(legacyNodes)
+		legacyNodes, err = normalizeNodes(legacyNodes)
+		if err != nil {
+			return nil, err
+		}
 		if err := ValidateNodes(legacyNodes); err != nil {
 			return nil, err
 		}
@@ -129,7 +133,9 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 			}
 			detail = ed
 			if hasFormJSON {
-				specs, _, err := buildFormFieldSpecs(tx, formJSON)
+				specs, _, err := buildFormFieldSpecsForEntity(
+					tx, detail.Entity.ID, formJSON,
+				)
 				if err != nil {
 					return err
 				}
@@ -194,6 +200,22 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 		}
 		if err := tx.Create(&def).Error; err != nil {
 			return err
+		}
+		if hasFormJSON {
+			if err := validateFlowDesignDependencyCandidate(
+				tx, def.ID, detail.Entity.ID, formJSON,
+			); err != nil {
+				return err
+			}
+			validation, err := entity.ValidateEntityDesign(
+				tx, detail.Entity.ID, nil,
+			)
+			if err != nil {
+				return err
+			}
+			if !validation.Valid {
+				return flowDesignPublishError(validation)
+			}
 		}
 
 		if hasFlowJSON && kind != model.FlowKindNormal {
@@ -333,7 +355,7 @@ func createPrivateEntityTx(
 	}
 	var specs []FormFieldSpec
 	if hasFormJSON {
-		specs, _, err = buildFormFieldSpecs(tx, formJSON)
+		specs, _, err = buildFormFieldSpecsForEntity(tx, e.ID, formJSON)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -513,6 +535,7 @@ func GetDefinitionDetail(db *gorm.DB, id int64) (*DefinitionDetail, error) {
 		FlowJSON:   flowJSON,
 		Entity:     ed.Entity,
 		Fields:     nonNilFields(ed.Fields),
+		Relations:  nonNilRelations(ed.Relations),
 		Nodes:      nodes,
 		Layouts:    nonNilLayouts(ed.Layouts),
 	}, nil
@@ -527,6 +550,12 @@ func UpdateDefinition(db *gorm.DB, actor Actor, id int64, in UpdateDefinitionInp
 			return err
 		}
 		if err := requireDefinitionManage(def, actor); err != nil {
+			return err
+		}
+		if def.Status == model.FlowStatusPublished {
+			return ErrDefinitionDesignImmutable
+		}
+		if err := guardSharedFlowDraft(tx, id); err != nil {
 			return err
 		}
 		updates := make(map[string]any)
@@ -640,12 +669,15 @@ func UpdateDefinition(db *gorm.DB, actor Actor, id int64, in UpdateDefinitionInp
 
 // SaveDefinitionNodes 全量替换流程节点（草稿或下架态可改）。
 func SaveDefinitionNodes(db *gorm.DB, actor Actor, flowID int64, nodes []FlowNodeDTO) ([]FlowNodeDTO, error) {
-	nodes = normalizeNodes(nodes)
+	nodes, err := normalizeNodes(nodes)
+	if err != nil {
+		return nil, err
+	}
 	if err := ValidateNodes(nodes); err != nil {
 		return nil, err
 	}
 	var saved []FlowNodeDTO
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err = db.Transaction(func(tx *gorm.DB) error {
 		def, err := lockDefinitionByID(tx, flowID)
 		if err != nil {
 			return err
@@ -655,6 +687,9 @@ func SaveDefinitionNodes(db *gorm.DB, actor Actor, flowID int64, nodes []FlowNod
 		}
 		if def.Status == model.FlowStatusPublished {
 			return ErrDefinitionNodesImmutable
+		}
+		if err := guardSharedFlowDraft(tx, flowID); err != nil {
+			return err
 		}
 		if def.Status != model.FlowStatusDraft && def.Status != model.FlowStatusOffline {
 			return ErrDefinitionStatusConflict
@@ -751,15 +786,25 @@ func saveDefinitionDesign(
 		if err := requireDefinitionManage(def, actor); err != nil {
 			return err
 		}
-		if def.Status == model.FlowStatusPublished {
+		releasing := versionSource == draftReleaseSource
+		if !releasing && def.Status == model.FlowStatusPublished {
 			return ErrDefinitionDesignImmutable
 		}
-		if def.Status != model.FlowStatusDraft && def.Status != model.FlowStatusOffline {
+		if !releasing {
+			if err := guardSharedFlowDraft(tx, id); err != nil {
+				return err
+			}
+		}
+		if !releasing && def.Status != model.FlowStatusDraft && def.Status != model.FlowStatusOffline {
 			return ErrDefinitionStatusConflict
+		}
+		if err := entity.LockEntityDesign(tx, def.EntityID); err != nil {
+			return err
 		}
 
 		updates := make(map[string]any)
 		changes := make([]fieldChange, 0)
+		var candidateForm map[string]any
 
 		if in.Name != nil {
 			name := strings.TrimSpace(*in.Name)
@@ -847,12 +892,19 @@ func saveDefinitionDesign(
 			if err != nil {
 				return err
 			}
-			specs, _, err := buildFormFieldSpecs(tx, normalized)
+			candidateForm = normalized
+			specs, _, err := buildFormFieldSpecsForEntity(
+				tx, def.EntityID, normalized,
+			)
 			if err != nil {
 				return err
 			}
 			syncSpecs := entitySyncSpecs(specs)
-			if def.FormMode == model.FlowFormModeReference {
+			if releasing {
+				if err := entity.ValidateFlowBindings(tx, def.EntityID, syncSpecs); err != nil {
+					return err
+				}
+			} else if def.FormMode == model.FlowFormModeReference {
 				if err := entity.SyncReferenceFields(tx, actor.UID, def.EntityID, syncSpecs); err != nil {
 					return err
 				}
@@ -879,7 +931,9 @@ func saveDefinitionDesign(
 			if err != nil {
 				return err
 			}
-			specs, _, err := buildFormFieldSpecs(tx, normalized)
+			specs, _, err := buildFormFieldSpecsForEntity(
+				tx, def.EntityID, normalized,
+			)
 			if err != nil {
 				return err
 			}
@@ -1007,15 +1061,33 @@ func saveDefinitionDesign(
 			}
 		}
 
+		if in.FormJSON != nil {
+			if err := validateFlowDesignDependencyCandidate(
+				tx, id, def.EntityID, candidateForm,
+			); err != nil {
+				return err
+			}
+		}
 		updates["update_uid"] = actor.UID
 		updates["update_time"] = time.Now()
 		if err := tx.Model(&model.FlowDefinition{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}
+		if in.FormJSON != nil {
+			validation, err := entity.ValidateEntityDesign(
+				tx, def.EntityID, nil,
+			)
+			if err != nil {
+				return err
+			}
+			if !validation.Valid {
+				return flowDesignPublishError(validation)
+			}
+		}
 		if err := auditUpdateTx(tx, model.FlowDefinition{}.TableName(), id, actor.UID, changes); err != nil {
 			return err
 		}
-		if shouldCreateDefinitionVersion(len(changes), versionSource) {
+		if !releasing && shouldCreateDefinitionVersion(len(changes), versionSource) {
 			if err := createDefinitionVersionTx(tx, id, actor.UID, versionSource, sourceVersionNo); err != nil {
 				return err
 			}
@@ -1028,12 +1100,76 @@ func saveDefinitionDesign(
 	return GetDefinitionDetail(db, id)
 }
 
+func validateFlowDesignDependencyCandidate(
+	tx *gorm.DB,
+	definitionID, entityID int64,
+	form map[string]any,
+) error {
+	specs, _, err := buildFormFieldSpecsForEntity(tx, entityID, form)
+	if err != nil {
+		return err
+	}
+	detail, err := entity.GetEntity(tx, entityID)
+	if err != nil {
+		return err
+	}
+	issues := formRulesValidationIssues(form, specs)
+	issues = append(issues, formFormulasValidationIssuesForDefinition(
+		tx, definitionID, form, specs, detail,
+	)...)
+	result := design.NormalizeResult(dedupeAndSortIssues(issues))
+	if result.Valid {
+		return nil
+	}
+	return flowDesignPublishError(result)
+}
+
 func shouldCreateDefinitionVersion(changeCount int, source string) bool {
 	return changeCount > 0 || source == model.FlowDesignVersionSourceRollback
 }
 
 // PublishDefinition 发布流程定义（校验节点配置并递增版本）。
 func PublishDefinition(db *gorm.DB, actor Actor, id int64) (*PublishResult, error) {
+	return publishDefinition(db, actor, id, false)
+}
+
+// PublishEntityWithOwner 按流程、实体顺序锁定并发布私有设计，引用实体不改流程版本。
+func PublishEntityWithOwner(db *gorm.DB, actor Actor, id, revision int64, fingerprint string) (*model.EntityDesignDraft, error) {
+	var draft *model.EntityDesignDraft
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var owner model.FlowDefinition
+		if err := tx.Where("entity_id = ? AND form_mode = ?", id, model.FlowFormModeSelf).Order("id").Limit(1).Find(&owner).Error; err != nil {
+			return err
+		}
+		if owner.ID != 0 {
+			def, err := lockDefinitionByID(tx, owner.ID)
+			if err != nil {
+				return err
+			}
+			if err := requireDefinitionManage(def, actor); err != nil {
+				return entity.ErrNoPermission
+			}
+			if def.Status != model.FlowStatusPublished {
+				return ErrDefinitionStatusConflict
+			}
+			owner = *def
+		}
+		var err error
+		draft, err = entity.PublishWithOwner(tx, id, actor.UID, revision, fingerprint, owner.ID, func(inner *gorm.DB) error {
+			if _, err := publishDefinition(inner, actor, owner.ID, true); err != nil {
+				return err
+			}
+			return rebaseOwnerDraftTx(inner, actor, &owner)
+		})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return draft, nil
+}
+
+func publishDefinition(db *gorm.DB, actor Actor, id int64, joint bool) (*PublishResult, error) {
 	var res PublishResult
 	err := db.Transaction(func(tx *gorm.DB) error {
 		def, err := lockDefinitionByID(tx, id)
@@ -1043,11 +1179,23 @@ func PublishDefinition(db *gorm.DB, actor Actor, id int64) (*PublishResult, erro
 		if err := requireDefinitionManage(def, actor); err != nil {
 			return err
 		}
-		if def.Status == model.FlowStatusPublished {
+		if joint {
+			if def.Status != model.FlowStatusPublished && def.Status != model.FlowStatusOffline {
+				return ErrDefinitionStatusConflict
+			}
+		} else if def.Status == model.FlowStatusPublished {
 			return ErrDefinitionAlreadyPublished
 		}
-		if def.Status != model.FlowStatusDraft && def.Status != model.FlowStatusOffline {
+		if !joint && def.Status != model.FlowStatusDraft && def.Status != model.FlowStatusOffline {
 			return ErrDefinitionStatusConflict
+		}
+		if !joint {
+			if err := guardSharedFlowDraft(tx, id); err != nil {
+				return err
+			}
+		}
+		if err := entity.LockEntityDesign(tx, def.EntityID); err != nil {
+			return err
 		}
 		ed, err := entity.GetEntity(tx, def.EntityID)
 		if err != nil {
@@ -1063,11 +1211,29 @@ func PublishDefinition(db *gorm.DB, actor Actor, id int64) (*PublishResult, erro
 			if err != nil {
 				return err
 			}
-			specs, _, err := buildFormFieldSpecs(tx, normalizedForm)
+			specs, _, err := buildFormFieldSpecsForEntity(
+				tx, def.EntityID, normalizedForm,
+			)
 			if err != nil {
 				return err
 			}
 			fieldTypes = formFieldTypesFromSpecs(specs)
+		}
+		validation, err := ValidateFlowDesign(tx, actor, id, DesignCheckInput{})
+		if err != nil {
+			return err
+		}
+		if !validation.Valid {
+			return flowDesignPublishError(validation)
+		}
+		entityValidation, err := entity.ValidateEntityDesign(
+			tx, def.EntityID, nil,
+		)
+		if err != nil {
+			return err
+		}
+		if !entityValidation.Valid {
+			return flowDesignPublishError(entityValidation)
 		}
 
 		newVersion := def.Version + 1
@@ -1176,6 +1342,35 @@ func PublishDefinition(db *gorm.DB, actor Actor, id int64) (*PublishResult, erro
 	return &res, nil
 }
 
+func flowDesignPublishError(result design.Result) error {
+	messages := make([]string, 0, 3)
+	nodes := make([]FlowValidationNode, 0, len(result.Issues))
+	errorType := "design.invalid"
+	for _, issue := range result.Issues {
+		if issue.Severity != design.SeverityError {
+			continue
+		}
+		if len(messages) == 0 {
+			errorType = issue.Rule
+		}
+		if len(messages) < 3 {
+			messages = append(messages, issue.Message)
+		}
+		if issue.NodeID != "" {
+			nodes = append(nodes, FlowValidationNode{NodeID: issue.NodeID})
+		}
+	}
+	if len(messages) == 0 {
+		return ErrDefinitionDesignInvalid
+	}
+	return &FlowValidationError{
+		ErrorType: errorType,
+		Nodes:     compactValidationNodes(nodes),
+		Message:   ErrDefinitionDesignInvalid.Error() + "：" + strings.Join(messages, "；"),
+		Cause:     ErrDefinitionDesignInvalid,
+	}
+}
+
 func normalizeDefinitionCreateMeta(groupID int64, kind int, bgColor string) (int, string, error) {
 	if groupID < 0 {
 		return 0, "", ErrDefinitionGroupInvalid
@@ -1281,7 +1476,10 @@ func canonicalDesignFlowText(def *model.FlowDefinition, oldNodes []FlowNodeDTO) 
 }
 
 func canonicalFlowNodeContentText(nodes []FlowNodeDTO) (string, error) {
-	normalized := normalizeNodes(nodes)
+	normalized, err := normalizeNodes(nodes)
+	if err != nil {
+		return "", err
+	}
 	sanitized := make([]FlowNodeDTO, len(normalized))
 	for index, node := range normalized {
 		node.ID = 0

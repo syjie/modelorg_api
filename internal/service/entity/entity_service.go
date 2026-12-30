@@ -10,25 +10,29 @@ import (
 	"unicode/utf8"
 
 	"modelorg-api/internal/audit"
+	"modelorg-api/internal/design"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/rules"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
-	ErrEntityNotFound     = errors.New("实体不存在")
-	ErrAPINameExists      = errors.New("API 名称已存在")
-	ErrNameRequired       = errors.New("实体名称不能为空")
-	ErrAPINameImmutable   = errors.New("API 名称发布后不可修改")
-	ErrFieldNameImmutable = errors.New("已发布实体字段名不可修改，请走「新列 + 搬迁 + 停用旧列」")
-	ErrTypeImmutable      = errors.New("已发布实体字段类型/多值属性不可修改，请走「新列 + 搬迁 + 停用旧列」")
-	ErrFieldNotFound      = errors.New("字段不存在")
-	ErrFieldNameExists    = errors.New("字段名已存在")
-	ErrFieldCountExceeded = errors.New("字段数超过硬上限（500）")
-	ErrRelationRequired   = errors.New("lookup/masterDetail 字段必须配置关联关系")
-	ErrRelationTarget     = errors.New("关联的目标实体不存在")
-	ErrSelfRelation       = errors.New("不能关联自身实体")
-	ErrNameTooLong        = errors.New("实体名称不能超过 64 个字符")
+	ErrEntityNotFound      = errors.New("实体不存在")
+	ErrAPINameExists       = errors.New("API 名称已存在")
+	ErrNameRequired        = errors.New("实体名称不能为空")
+	ErrAPINameImmutable    = errors.New("API 名称发布后不可修改")
+	ErrFieldNameImmutable  = errors.New("已发布实体字段名不可修改，请走「新列 + 搬迁 + 停用旧列」")
+	ErrTypeImmutable       = errors.New("已发布实体字段类型/多值属性不可修改，请走「新列 + 搬迁 + 停用旧列」")
+	ErrFieldNotFound       = errors.New("字段不存在")
+	ErrFieldNameExists     = errors.New("字段名已存在")
+	ErrFieldCountExceeded  = errors.New("字段数超过硬上限（500）")
+	ErrRelationRequired    = errors.New("lookup/masterDetail 字段必须配置关联关系")
+	ErrRelationTarget      = errors.New("关联的目标实体不存在")
+	ErrSelfRelation        = errors.New("不能关联自身实体")
+	ErrNameTooLong         = errors.New("实体名称不能超过 64 个字符")
+	ErrEntityDesignInvalid = errors.New("实体设计检查未通过")
 )
 
 const (
@@ -116,14 +120,11 @@ type UpdateInput struct {
 	AclMode    string
 	AclUIDJSON []int64
 	Remark     string
+	LabelsJSON map[string]any
 }
 
 // UpdateEntity 更新实体元数据（api_name 不可改）。
 func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Entity, error) {
-	var e model.Entity
-	if err := db.First(&e, entityID).Error; err != nil {
-		return nil, ErrEntityNotFound
-	}
 	if err := validateEntityName(strings.TrimSpace(in.Name)); err != nil {
 		return nil, err
 	}
@@ -133,6 +134,7 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 	if err := validateACLUIDs(in.AclUIDJSON); err != nil {
 		return nil, err
 	}
+	in.TitleField = strings.TrimSpace(in.TitleField)
 	updates := map[string]any{
 		"name":        strings.TrimSpace(in.Name),
 		"update_uid":  uid,
@@ -151,20 +153,74 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 		}
 		updates["acl_uid_json"] = text
 	}
+	if in.LabelsJSON != nil {
+		text, err := jsonbText(in.LabelsJSON)
+		if err != nil {
+			return nil, err
+		}
+		updates["labels_json"] = text
+	}
 	updates["remark"] = in.Remark
-	if err := db.Model(&e).Updates(updates).Error; err != nil {
+	var saved model.Entity
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockLiveDesignWrite(tx, entityID); err != nil {
+			return err
+		}
+		var current model.Entity
+		if err := tx.First(&current, entityID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrEntityNotFound
+			}
+			return err
+		}
+		if in.TitleField != "" && in.TitleField != "title" {
+			var count int64
+			if err := tx.Model(&model.EntityField{}).
+				Where(
+					"entity_id = ? AND field = ? AND status = ?",
+					entityID,
+					in.TitleField,
+					model.FieldStatusEnabled,
+				).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf(
+					"%w：标题字段不存在或已停用",
+					ErrValidateFailed,
+				)
+			}
+		}
+		update := tx.Model(&model.Entity{}).
+			Where("id = ?", entityID).
+			Updates(updates)
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected == 0 {
+			return ErrEntityNotFound
+		}
+		if err := tx.First(&saved, entityID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrEntityNotFound
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	if err := db.First(&e, entityID).Error; err != nil {
-		return nil, err
-	}
-	return &e, nil
+	return &saved, nil
 }
 
 // EntityListItem 实体列表行（含字段数）。
 type EntityListItem struct {
 	model.Entity
-	FieldCount int64 `json:"field_count"`
+	FieldCount  int64  `json:"field_count"`
+	CreatorName string `json:"creator_name"`
+	UpdaterName string `json:"updater_name"`
 }
 
 // EntityPage 实体分页结果。
@@ -209,24 +265,79 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 	if rows.Error != nil {
 		return result, rows.Error
 	}
+	if err := fillEntityUserNames(db, result.List); err != nil {
+		return result, err
+	}
 	return result, nil
+}
+
+func fillEntityUserNames(db *gorm.DB, items []EntityListItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(items)*2)
+	seen := make(map[int64]struct{}, len(items)*2)
+	addID := func(uid int64) {
+		if uid <= 0 {
+			return
+		}
+		if _, exists := seen[uid]; exists {
+			return
+		}
+		seen[uid] = struct{}{}
+		ids = append(ids, uid)
+	}
+	for _, item := range items {
+		addID(item.CreateUID)
+		addID(item.UpdateUID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var users []model.User
+	if err := db.Select("id", "username", "nickname").Where("id IN ?", ids).Find(&users).Error; err != nil {
+		return err
+	}
+	names := make(map[int64]string, len(users))
+	for _, user := range users {
+		names[user.ID] = entityUserDisplayName(user)
+	}
+	for i := range items {
+		items[i].CreatorName = names[items[i].CreateUID]
+		items[i].UpdaterName = names[items[i].UpdateUID]
+	}
+	return nil
+}
+
+func entityUserDisplayName(user model.User) string {
+	if name := strings.TrimSpace(user.Nickname); name != "" {
+		return name
+	}
+	return strings.TrimSpace(user.Username)
 }
 
 // EntityDetail 实体详情（元数据 + 字段 + 关系 + 布局 + 权限）。
 type EntityDetail struct {
-	Entity       *model.Entity          `json:"entity"`
-	Fields       []model.EntityField    `json:"fields"`
-	Relations    []model.EntityRelation `json:"relations"`
-	Layouts      []model.EntityLayout   `json:"layouts"`
-	Acls         []model.EntityAcl      `json:"acls"`
-	EnabledCount int                    `json:"enabled_count"`
+	sampleAggregates      map[string]any
+	sampleContext         *detailSampleContext
+	writebackTargetFields map[int64][]model.EntityField
+	Entity                *model.Entity          `json:"entity"`
+	Fields                []model.EntityField    `json:"fields"`
+	Relations             []model.EntityRelation `json:"relations"`
+	Layouts               []model.EntityLayout   `json:"layouts"`
+	Acls                  []model.EntityAcl      `json:"acls"`
+	Rules                 []rules.Rule           `json:"rules,omitempty"`
+	EnabledCount          int                    `json:"enabled_count"`
 }
 
 // GetEntity 实体详情。
 func GetEntity(db *gorm.DB, entityID int64) (*EntityDetail, error) {
 	var e model.Entity
 	if err := db.First(&e, entityID).Error; err != nil {
-		return nil, ErrEntityNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrEntityNotFound
+		}
+		return nil, err
 	}
 	var fields []model.EntityField
 	if err := db.Where("entity_id = ?", entityID).Order("sort asc, id asc").Find(&fields).Error; err != nil {
@@ -234,6 +345,10 @@ func GetEntity(db *gorm.DB, entityID int64) (*EntityDetail, error) {
 	}
 	var relations []model.EntityRelation
 	if err := db.Where("entity_id = ?", entityID).Find(&relations).Error; err != nil {
+		return nil, err
+	}
+	writebackTargetFields, err := loadWritebackTargetFields(db, relations)
+	if err != nil {
 		return nil, err
 	}
 	var layouts []model.EntityLayout
@@ -251,91 +366,238 @@ func GetEntity(db *gorm.DB, entityID int64) (*EntityDetail, error) {
 		}
 	}
 	return &EntityDetail{
-		Entity:       &e,
-		Fields:       fields,
-		Relations:    relations,
-		Layouts:      layouts,
-		Acls:         acls,
-		EnabledCount: enabled,
+		Entity:                &e,
+		Fields:                fields,
+		Relations:             relations,
+		Layouts:               layouts,
+		Acls:                  acls,
+		EnabledCount:          enabled,
+		writebackTargetFields: writebackTargetFields,
 	}, nil
 }
 
 // OfflineEntity 下架实体（只改状态，表和列保留）。
 func OfflineEntity(db *gorm.DB, uid, entityID int64) error {
-	var e model.Entity
-	if err := db.First(&e, entityID).Error; err != nil {
-		return ErrEntityNotFound
-	}
-	if e.Status != model.EntityStatusPublished {
-		return errors.New("仅已发布实体可下架")
-	}
-	return db.Model(&e).Updates(map[string]any{
-		"status":      model.EntityStatusOffline,
-		"update_uid":  uid,
-		"update_time": time.Now(),
-	}).Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockLiveDesignWrite(tx, entityID); err != nil {
+			return err
+		}
+		var e model.Entity
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&e, entityID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrEntityNotFound
+			}
+			return err
+		}
+		if e.Status != model.EntityStatusPublished {
+			return errors.New("仅已发布实体可下架")
+		}
+		if err := ensureEntityOfflineAllowed(tx, entityID); err != nil {
+			return err
+		}
+		return tx.Model(&e).Updates(map[string]any{
+			"status":      model.EntityStatusOffline,
+			"update_uid":  uid,
+			"update_time": time.Now(),
+		}).Error
+	})
 }
 
 // PublishResult 发布结果。
 type PublishResult struct {
-	SQL     []string `json:"sql,omitempty"` // dry-run 时的预览 SQL
-	Version int      `json:"version"`
-	Warning string   `json:"warning"`
+	SQL        []string      `json:"sql,omitempty"` // dry-run 时的预览 SQL
+	Summary    []string      `json:"summary"`
+	Validation design.Result `json:"validation"`
+	Version    int           `json:"version"`
+	Warning    string        `json:"warning"`
 }
 
 // PublishEntity 发布实体：单事务内 DDL + 元数据写入；dryRun 时只生成预览 SQL。
 func PublishEntity(db, ddlDB *gorm.DB, uid, entityID int64, dryRun bool) (*PublishResult, error) {
-	detail, err := GetEntity(db, entityID)
+	detail, fields, stmts, validation, warn, err := prepareEntityPublish(db, entityID)
 	if err != nil {
 		return nil, err
 	}
-	e := detail.Entity
-	fields := enabledFields(detail.Fields)
-	if len(fields) > maxFieldCount-defaultFieldCount {
-		return nil, ErrFieldCountExceeded
-	}
-	warn := ""
-	if len(fields) > warnFieldCount-defaultFieldCount {
-		warn = fmt.Sprintf("字段数 %d 超过 %d，建议拆分实体", len(fields), warnFieldCount-defaultFieldCount)
-	}
-	if err := validatePublishRelations(db, e, detail); err != nil {
-		return nil, err
-	}
-
-	stmts, err := buildDDL(db, e, fields)
-	if err != nil {
-		return nil, err
-	}
+	summary := buildPublishSummary(detail, fields, stmts)
 	if dryRun {
-		return &PublishResult{SQL: stmts, Warning: warn}, nil
+		return &PublishResult{
+			SQL:        stmts,
+			Summary:    summary,
+			Validation: validation,
+			Warning:    warn,
+		}, nil
 	}
 
 	exec := ddlDB
 	if exec == nil {
 		exec = db
 	}
+	resultVersion := 0
 	err = exec.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, fmt.Sprintf("entity_publish:%d", entityID)).Error; err != nil {
+		if err := lockLiveDesignWrite(tx, entityID); err != nil {
 			return err
 		}
+		current, currentFields, currentStmts, currentValidation, currentWarning, err := prepareEntityPublish(tx, entityID)
+		if err != nil {
+			return err
+		}
+		summary = buildPublishSummary(current, currentFields, currentStmts)
+		validation = currentValidation
+		warn = currentWarning
+		stmts = currentStmts
 		for _, s := range stmts {
-			if err := tx.Exec(s).Error; err != nil {
+			if err := tx.Transaction(func(write *gorm.DB) error { return write.Exec(s).Error }); err != nil {
+				if uniqueErr := mapUniqueRuleViolation(tx, current.Entity, err); errors.Is(
+					uniqueErr, ErrUniqueConflict,
+				) {
+					return uniqueErr
+				}
 				return fmt.Errorf("执行 DDL 失败: %s: %w", s, err)
 			}
 		}
-		return tx.Model(&model.Entity{}).Where("id = ?", entityID).Updates(map[string]any{
+		if err := tx.Model(&model.Entity{}).Where("id = ?", entityID).Updates(map[string]any{
 			"status":      model.EntityStatusPublished,
 			"version":     gorm.Expr("version + 1"),
 			"update_uid":  uid,
 			"update_time": time.Now(),
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+		resultVersion = current.Entity.Version + 1
+		if err := audit.Record(
+			tx,
+			model.Entity{}.TableName(),
+			entityID,
+			model.LogEventUpdate,
+			"status",
+			fmt.Sprintf("%d", current.Entity.Status),
+			fmt.Sprintf("%d", model.EntityStatusPublished),
+			uid,
+		); err != nil {
+			return err
+		}
+		if err := audit.Record(
+			tx,
+			model.Entity{}.TableName(),
+			entityID,
+			model.LogEventUpdate,
+			"version",
+			fmt.Sprintf("%d", current.Entity.Version),
+			fmt.Sprintf("%d", resultVersion),
+			uid,
+		); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	_ = audit.Record(db, model.Entity{}.TableName(), e.ID, model.LogEventUpdate, "status",
-		fmt.Sprintf("%d", e.Status), fmt.Sprintf("%d", model.EntityStatusPublished), uid)
-	return &PublishResult{Version: e.Version + 1, Warning: warn}, nil
+	return &PublishResult{
+		Summary:    summary,
+		Validation: validation,
+		Version:    resultVersion,
+		Warning:    warn,
+	}, nil
+}
+
+func prepareEntityPublish(
+	db *gorm.DB,
+	entityID int64,
+) (*EntityDetail, []model.EntityField, []string, design.Result, string, error) {
+	detail, err := GetEntity(db, entityID)
+	if err != nil {
+		return nil, nil, nil, design.Result{}, "", err
+	}
+	validation, err := ValidateEntityDesign(db, entityID, nil)
+	if err != nil {
+		return nil, nil, nil, design.Result{}, "", err
+	}
+	if !validation.Valid {
+		return detail, nil, nil, validation, "", designValidationError(ErrEntityDesignInvalid, validation)
+	}
+	fields := enabledFields(detail.Fields)
+	if len(fields) > maxFieldCount-defaultFieldCount {
+		return nil, nil, nil, validation, "", ErrFieldCountExceeded
+	}
+	warn := ""
+	if len(fields) > warnFieldCount-defaultFieldCount {
+		warn = fmt.Sprintf("字段数 %d 超过 %d，建议拆分实体", len(fields), warnFieldCount-defaultFieldCount)
+	}
+	if err := validatePublishRelations(db, detail.Entity, detail); err != nil {
+		return nil, nil, nil, validation, "", err
+	}
+	stmts, err := buildDDL(db, detail.Entity, fields)
+	if err != nil {
+		return nil, nil, nil, validation, "", err
+	}
+	uniqueStmts, err := buildEnabledUniqueIndexSQL(db, detail.Entity, fields)
+	if err != nil {
+		return nil, nil, nil, validation, "", err
+	}
+	stmts = append(stmts, uniqueStmts...)
+	return detail, fields, stmts, validation, warn, nil
+}
+
+func buildPublishSummary(
+	detail *EntityDetail,
+	fields []model.EntityField,
+	stmts []string,
+) []string {
+	summary := make([]string, 0, 4)
+	table := EntityTableName(detail.Entity.APIName)
+	if len(stmts) > 0 && strings.HasPrefix(stmts[0], "CREATE TABLE") {
+		summary = append(summary, fmt.Sprintf("创建数据表 %s，包含 %d 个启用字段", table, len(fields)))
+	} else if len(stmts) > 0 {
+		addedFields := make([]string, 0, len(fields))
+		for _, field := range fields {
+			columns, err := ColumnSpecs(&field)
+			if err != nil {
+				continue
+			}
+			added := false
+			for _, column := range columns {
+				needle := fmt.Sprintf(`ADD COLUMN "%s"`, column.Name)
+				for _, stmt := range stmts {
+					if strings.Contains(stmt, needle) {
+						added = true
+						break
+					}
+				}
+				if added {
+					break
+				}
+			}
+			if added {
+				addedFields = append(addedFields, field.Label)
+			}
+		}
+		if len(addedFields) > 0 {
+			summary = append(summary, "新增物理列："+strings.Join(addedFields, "、"))
+		}
+		indexCount := 0
+		for _, stmt := range stmts {
+			if strings.HasPrefix(stmt, "CREATE INDEX") {
+				indexCount++
+			}
+		}
+		if indexCount > 0 {
+			summary = append(summary, fmt.Sprintf("补齐 %d 个关联索引（已存在时跳过）", indexCount))
+		}
+	}
+	disabled := make([]string, 0)
+	for _, field := range detail.Fields {
+		if field.Status == model.FieldStatusDisabled {
+			disabled = append(disabled, field.Label)
+		}
+	}
+	if len(disabled) > 0 {
+		summary = append(summary, "停用字段保留原物理列："+strings.Join(disabled, "、"))
+	}
+	if len(summary) == 0 {
+		summary = append(summary, "数据结构无变化，仅更新实体发布状态")
+	}
+	return summary
 }
 
 func enabledFields(fields []model.EntityField) []model.EntityField {
@@ -444,6 +706,12 @@ func buildDDL(db *gorm.DB, e *model.Entity, fields []model.EntityField) ([]strin
 		return append([]string{sql}, indexes...), nil
 	}
 	var stmts []string
+	if !existing["sort_no"] {
+		stmts = append(stmts, fmt.Sprintf(
+			"ALTER TABLE %s ADD COLUMN sort_no bigint NOT NULL DEFAULT 0",
+			table,
+		))
+	}
 	for _, f := range fields {
 		cols, err := ColumnSpecs(&f)
 		if err != nil {
@@ -483,6 +751,7 @@ func createTableSQL(e *model.Entity, fields []model.EntityField) (string, []stri
 		"status int NOT NULL DEFAULT 1",
 		"is_deleted smallint NOT NULL DEFAULT 0",
 		"master_id bigint NOT NULL DEFAULT 0",
+		"sort_no bigint NOT NULL DEFAULT 0",
 		"create_uid bigint NOT NULL DEFAULT 0",
 		"update_uid bigint NOT NULL DEFAULT 0",
 		"create_time timestamptz NOT NULL DEFAULT now()",

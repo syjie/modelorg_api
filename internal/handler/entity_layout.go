@@ -29,7 +29,14 @@ func EntityRuntimeLayoutGet(db *gorm.DB) gin.HandlerFunc {
 			entityErr(c, err)
 			return
 		}
-		layout, err := entity.GetLayout(db, entityID, c.Param("layoutType"))
+		u := cur(c)
+		layout, err := entity.GetRuntimeLayout(
+			db,
+			entityID,
+			c.Param("layoutType"),
+			u.UID,
+			u.IsSuper,
+		)
 		if err != nil {
 			entityErr(c, err)
 			return

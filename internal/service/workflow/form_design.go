@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -9,6 +8,7 @@ import (
 	"strings"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 	"modelorg-api/internal/service/entity"
 
 	"gorm.io/gorm"
@@ -36,6 +36,7 @@ type FormFieldSpec struct {
 	DefaultSourceSet bool
 	Sort             int
 	Relation         *entity.RelationInput
+	LookupFields     []model.EntityField
 	Sync             bool
 }
 
@@ -318,28 +319,39 @@ func normalizeFormJSON(raw any) (map[string]any, error) {
 	if x, ok := raw.(JSONMap); ok {
 		raw = map[string]any(x)
 	}
+	if x, ok := raw.(model.JSONObject); ok {
+		raw = map[string]any(x)
+	}
 	if text, ok := raw.(string); ok {
 		text = strings.TrimSpace(text)
 		if text == "" {
 			return map[string]any{"rule": []any{}, "options": map[string]any{}}, nil
 		}
 		var decoded any
-		if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(text), &decoded); err != nil {
 			return nil, fmt.Errorf("%w：form_json 不是合法 JSON", ErrFormJSONInvalid)
 		}
 		raw = decoded
 	}
 	var ruleRaw any
 	options := map[string]any{}
+	designer := map[string]any{}
 	switch x := raw.(type) {
 	case []any:
 		ruleRaw = x
 	case []map[string]any:
 		ruleRaw = x
+	case model.JSONArray:
+		ruleRaw = []map[string]any(x)
 	case map[string]any:
 		ruleRaw = firstNonNil(x["rule"], x["fields"])
 		if opts, ok := asMap(x["options"]); ok {
 			options = cloneJSONValue(opts).(map[string]any)
+		}
+		if d, ok := asMap(x["designer"]); ok {
+			if cloned, cloneOK := cloneJSONValue(d).(map[string]any); cloneOK {
+				designer = cloned
+			}
 		}
 	default:
 		return nil, fmt.Errorf("%w：form_json 必须是对象或数组", ErrFormJSONInvalid)
@@ -357,7 +369,23 @@ func normalizeFormJSON(raw any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"rule": rules, "options": options}, nil
+	result := map[string]any{"rule": rules, "options": options}
+	if len(designer) > 0 {
+		if layout, exists := designer["layout"]; exists && layout != nil {
+			layoutMap, isMap := asMap(layout)
+			_, hasVersion := layoutMap["version"]
+			_, hasNodes := layoutMap["nodes"]
+			if isMap && (hasVersion || hasNodes) {
+				normalizedLayout, err := normalizeFormContainerLayout(layout, rules)
+				if err != nil {
+					return nil, fmt.Errorf("%w：%v", ErrFormJSONInvalid, err)
+				}
+				designer["layout"] = normalizedLayout
+			}
+		}
+		result["designer"] = designer
+	}
+	return result, nil
 }
 
 func normalizeFormRuleList(items []any, parent string, seen map[string]struct{}) ([]any, error) {
@@ -430,7 +458,7 @@ func normalizeFormRule(rule map[string]any, parent string, index int, seen map[s
 	if rawValidate, exists := out["validate"]; exists && rawValidate != nil {
 		if text, ok := rawValidate.(string); ok {
 			var decoded any
-			if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &decoded); err == nil {
+			if err := jsoncodec.Unmarshal([]byte(strings.TrimSpace(text)), &decoded); err == nil {
 				out["validate"] = decoded
 			}
 		}
@@ -684,14 +712,81 @@ func resolveFormRelation(db *gorm.DB, spec FormFieldSpec) (*entity.RelationInput
 	if filters, ok := asMap(firstNonNil(spec.Props["field_filters"], config["fieldFilters"])); ok {
 		rel.FieldFiltersJSON = cloneJSONValue(filters).(map[string]any)
 	}
+	rawSubtable := firstNonNil(
+		spec.Props["subtable_config"], config["subtableConfig"],
+	)
+	if rawSubtable != nil {
+		subtable, ok := asMap(rawSubtable)
+		if !ok {
+			return nil, fmt.Errorf(
+				"%w：字段 %s 的 subtable_config 必须是对象",
+				ErrFormJSONInvalid, spec.Field,
+			)
+		}
+		rel.SubtableJSON = cloneJSONValue(subtable).(map[string]any)
+	}
+	if spec.EntityType == "masterDetail" {
+		if _, err := entity.NormalizeMasterDetailSubtableConfig(
+			rel.SubtableJSON,
+		); err != nil {
+			return nil, fmt.Errorf(
+				"%w：字段 %s 的子表配置无效：%v",
+				ErrFormJSONInvalid, spec.Field, err,
+			)
+		}
+	}
 	if ops, exists := config["operations"]; exists && ops != nil {
-		rel.WritebackJSON = map[string]any{"operations": cloneJSONValue(ops)}
+		rel.WritebackJSON = legacyFormLinkWriteback(ops)
 	}
 	return rel, nil
 }
 
+func legacyFormLinkWriteback(raw any) map[string]any {
+	items, ok := asSlice(raw)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	result := make(map[string]any, len(items))
+	for _, item := range items {
+		operation, ok := asMap(item)
+		if !ok {
+			continue
+		}
+		source := firstString(operation, "sourceField", "source_field", "source")
+		target := firstString(operation, "targetField", "target_field", "target")
+		if source == "" || target == "" {
+			continue
+		}
+		operator := strings.ToLower(firstString(operation, "operator"))
+		if operator == "" {
+			operator = "replace"
+		}
+		mapping := map[string]any{
+			"source":       source,
+			"source_field": source,
+			"operator":     operator,
+		}
+		if operator == "replace" {
+			mapping["overwrite"] = true
+		}
+		result[target] = mapping
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
 // buildFormFieldSpecs 将 form_json 展平为实体同步规格，并解析关联字段的目标实体。
 func buildFormFieldSpecs(db *gorm.DB, raw any) ([]FormFieldSpec, map[string]bool, error) {
+	return buildFormFieldSpecsForEntity(db, 0, raw)
+}
+
+func buildFormFieldSpecsForEntity(
+	db *gorm.DB,
+	entityID int64,
+	raw any,
+) ([]FormFieldSpec, map[string]bool, error) {
 	specs, names, err := collectFormFields(raw)
 	if err != nil {
 		return nil, nil, err
@@ -701,9 +796,83 @@ func buildFormFieldSpecs(db *gorm.DB, raw any) ([]FormFieldSpec, map[string]bool
 		if err != nil {
 			return nil, nil, err
 		}
+		if db != nil && entityID > 0 &&
+			specs[i].EntityType == "masterDetail" &&
+			relation != nil {
+			existingField, err := existingFormField(
+				db, entityID, specs[i].Field,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			relation, err = entity.EffectiveSyncRelation(db, entityID, existingField, relation, specs[i].EntityType)
+			if err != nil {
+				return nil, nil, err
+			}
+			excludeRelationID, err := existingFormRelationID(db, entityID, existingField)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := entity.ValidateMasterDetailConfig(
+				db,
+				entityID,
+				relation.TargetEntityID,
+				excludeRelationID,
+				relation.SubtableJSON,
+			); err != nil {
+				return nil, nil, fmt.Errorf(
+					"字段 %s：%w", specs[i].Field, err,
+				)
+			}
+		}
 		specs[i].Relation = relation
+		if db != nil && relation != nil && specs[i].EntityType == "lookup" {
+			target, err := entity.GetEntity(db, relation.TargetEntityID)
+			if err == nil {
+				specs[i].LookupFields = target.Fields
+			} else if errors.Is(err, entity.ErrEntityNotFound) {
+				specs[i].LookupFields = []model.EntityField{}
+			} else {
+				return nil, nil, err
+			}
+		}
 	}
 	return specs, names, nil
+}
+
+func existingFormField(
+	db *gorm.DB,
+	entityID int64,
+	field string,
+) (*model.EntityField, error) {
+	var entityField model.EntityField
+	err := db.Select("id").
+		Where("entity_id = ? AND field = ?", entityID, field).
+		Take(&entityField).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &entityField, err
+}
+
+func existingFormRelationID(db *gorm.DB, entityID int64, entityField *model.EntityField) (int64, error) {
+	if entityField == nil {
+		return 0, nil
+	}
+	var relation model.EntityRelation
+	err := db.Select("id").
+		Where(
+			"entity_id = ? AND field_id = ?",
+			entityID, entityField.ID,
+		).
+		Take(&relation).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return relation.ID, nil
 }
 
 func entitySyncSpecs(specs []FormFieldSpec) []entity.FieldSyncSpec {
@@ -765,6 +934,9 @@ func formJSONFromEntity(ed *entity.EntityDetail) map[string]any {
 				props["title_field"] = rel.TitleField
 				if len(rel.DisplayFieldsJSON) > 0 {
 					props["display_fields"] = append([]string{}, rel.DisplayFieldsJSON...)
+				}
+				if len(rel.SubtableJSON) > 0 {
+					props["subtable_config"] = cloneJSONValue(rel.SubtableJSON)
 				}
 			}
 		}

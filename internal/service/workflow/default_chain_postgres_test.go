@@ -95,7 +95,7 @@ func TestFlowDatetimeDefaultChainAgainstPostgres(t *testing.T) {
 			return fmt.Errorf("synced moment field = %+v, want datetime default source", moment)
 		}
 		if _, err := PublishDefinition(tx, actor, created.Definition.ID); err != nil {
-			return err
+			return fmt.Errorf("publish: %w", err)
 		}
 
 		instance, err := CreateInstance(tx, actor, created.Definition.ID, CreateInstanceInput{
@@ -105,7 +105,7 @@ func TestFlowDatetimeDefaultChainAgainstPostgres(t *testing.T) {
 			},
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("create instance: %w", err)
 		}
 		if instance.Record == nil || instance.Record["moment"] == nil {
 			return fmt.Errorf("datetime default not persisted in flow record: %+v", instance.Record)

@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -130,7 +131,7 @@ func TestNormalizeFormJSONSupportsJSONMap(t *testing.T) {
 		t.Fatalf("first rule = %+v", first)
 	}
 	validate, _ := asMap(first["validate"])
-	if validate["required"] != true || validate["min"] != float64(2) {
+	if validate["required"] != true || validate["min"] != json.Number("2") {
 		t.Fatalf("decoded validate = %+v", validate)
 	}
 	second, _ := asMap(rules[1])
@@ -185,6 +186,36 @@ func TestNormalizeFormJSONFieldsAliasAndEmpty(t *testing.T) {
 	emptyOptions, _ := asMap(empty["options"])
 	if emptyOptions == nil {
 		t.Fatal("nil form options should be a map")
+	}
+}
+
+func TestNormalizeFormJSONPreservesDesignerExtensions(t *testing.T) {
+	normalized, err := normalizeFormJSON(map[string]any{
+		"fields": []map[string]any{{"field": "amount", "type": "number", "title": "金额"}},
+		"designer": map[string]any{
+			"rules": []any{map[string]any{"id": "r1", "name": "金额联动"}},
+			"formulas": []any{map[string]any{
+				"target": "total", "expression": "amount * 2", "result_type": "number",
+			}},
+			"layout": map[string]any{"columns": 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("normalizeFormJSON error = %v", err)
+	}
+	designer, ok := asMap(normalized["designer"])
+	if !ok {
+		t.Fatalf("designer missing: %+v", normalized)
+	}
+	rulesList, _ := asSlice(designer["rules"])
+	formulas, _ := asSlice(designer["formulas"])
+	layout, _ := asMap(designer["layout"])
+	if len(rulesList) != 1 || len(formulas) != 1 || layout["columns"] == nil {
+		t.Fatalf("designer = %+v", designer)
+	}
+	formulaItem, _ := asMap(formulas[0])
+	if formulaItem["expression"] != "amount * 2" {
+		t.Fatalf("formula = %+v", formulaItem)
 	}
 }
 
@@ -328,7 +359,10 @@ func TestResolveFormRelation(t *testing.T) {
 			"cascade_delete":        true,
 			"display_fields":        []any{"name", map[string]any{"field": "code"}},
 			"field_filters":         map[string]any{"status": "enabled"},
-			"formLinkConfig":        map[string]any{"operations": []any{"view", "edit"}},
+			"formLinkConfig": map[string]any{"operations": []any{
+				map[string]any{"sourceField": "name", "targetField": "copy", "operator": "replace"},
+				map[string]any{"sourceField": "amount", "targetField": "total", "operator": "increase"},
+			}},
 		},
 	}
 	rel, err := resolveFormRelation(nil, spec)
@@ -341,9 +375,15 @@ func TestResolveFormRelation(t *testing.T) {
 		rel.FieldFiltersJSON["status"] != "enabled" {
 		t.Fatalf("relation = %+v", rel)
 	}
-	ops, _ := asSlice(rel.WritebackJSON["operations"])
-	if len(ops) != 2 {
-		t.Fatalf("writeback operations = %+v", rel.WritebackJSON)
+	if _, legacy := rel.WritebackJSON["operations"]; legacy {
+		t.Fatalf("legacy operations key leaked into writeback map: %+v", rel.WritebackJSON)
+	}
+	copyMapping, _ := asMap(rel.WritebackJSON["copy"])
+	totalMapping, _ := asMap(rel.WritebackJSON["total"])
+	if copyMapping["source"] != "name" || copyMapping["operator"] != "replace" ||
+		copyMapping["overwrite"] != true ||
+		totalMapping["source"] != "amount" || totalMapping["operator"] != "increase" {
+		t.Fatalf("converted writeback = %+v", rel.WritebackJSON)
 	}
 
 	cfgSpec := FormFieldSpec{
@@ -362,6 +402,87 @@ func TestResolveFormRelation(t *testing.T) {
 	}
 	if rel.TargetEntityID != 77 || rel.RelationName != "cfg_rel" || rel.TitleField != "title" {
 		t.Fatalf("formLinkConfig relation = %+v", rel)
+	}
+}
+
+func TestSubtableConfigRoundTripsFormRelation(t *testing.T) {
+	subtable := map[string]any{
+		"min_rows":         float64(1),
+		"max_rows":         float64(5),
+		"allow_add":        false,
+		"allow_delete":     true,
+		"allow_copy":       false,
+		"allow_sort":       true,
+		"summary_position": "top",
+		"columns": []any{
+			map[string]any{"field": "name", "permission": "edit"},
+			map[string]any{"field": "amount", "permission": "read"},
+		},
+	}
+	relation, err := resolveFormRelation(nil, FormFieldSpec{
+		Field: "items", EntityType: "masterDetail",
+		Props: map[string]any{
+			"related_entity_id": float64(42),
+			"subtable_config":   subtable,
+		},
+	})
+	if err != nil {
+		t.Fatalf("resolve master detail relation: %v", err)
+	}
+	if relation.TargetEntityID != 42 ||
+		relation.SubtableJSON["min_rows"] != float64(1) ||
+		relation.SubtableJSON["allow_add"] != false ||
+		relation.SubtableJSON["summary_position"] != "top" {
+		t.Fatalf("resolved subtable relation = %+v", relation)
+	}
+	_, err = resolveFormRelation(nil, FormFieldSpec{
+		Field: "items", EntityType: "masterDetail",
+		Props: map[string]any{
+			"related_entity_id": float64(42),
+			"subtable_config": map[string]any{
+				"min_rows": float64(3),
+				"max_rows": float64(2),
+			},
+		},
+	})
+	if !errors.Is(err, ErrFormJSONInvalid) {
+		t.Fatalf("invalid subtable range error = %v", err)
+	}
+	_, err = resolveFormRelation(nil, FormFieldSpec{
+		Field: "items", EntityType: "masterDetail",
+		Props: map[string]any{
+			"related_entity_id": float64(42),
+			"subtable_config":   "invalid",
+		},
+	})
+	if !errors.Is(err, ErrFormJSONInvalid) {
+		t.Fatalf("invalid subtable shape error = %v", err)
+	}
+
+	form := formJSONFromEntity(&entity.EntityDetail{
+		Fields: []model.EntityField{
+			{
+				ID: 7, Field: "items", Label: "明细",
+				Type: "masterDetail", Status: model.FieldStatusEnabled,
+			},
+		},
+		Relations: []model.EntityRelation{{
+			FieldID:      7,
+			Type:         entity.RelationTypeMasterDetail,
+			SubtableJSON: model.JSONObject(subtable),
+		}},
+	})
+	rules, _ := asSlice(form["rule"])
+	if len(rules) != 1 {
+		t.Fatalf("rules = %+v", rules)
+	}
+	rule, _ := asMap(rules[0])
+	props, _ := asMap(rule["props"])
+	roundTrip, ok := asMap(props["subtable_config"])
+	if !ok ||
+		roundTrip["max_rows"] != float64(5) ||
+		roundTrip["summary_position"] != "top" {
+		t.Fatalf("form subtable config = %+v", props["subtable_config"])
 	}
 }
 

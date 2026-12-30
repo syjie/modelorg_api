@@ -29,6 +29,7 @@ func New(cfg *config.Config, db, ddlDB *gorm.DB) *gin.Engine {
 		// 应用端：菜单树、选项与运行能力
 		handler.RegisterSystemAppRoutes(authed, db)
 		handler.RegisterEntityAppRoutes(authed, db)
+		handler.RegisterEntityFlowSimulationRoutes(authed.Group("/entity"), db)
 		handler.RegisterEntityTransferRoutes(authed, db)
 		handler.RegisterAttachmentRoutes(authed, db)
 		handler.RegisterMessageRoutes(authed, db)
@@ -39,8 +40,10 @@ func New(cfg *config.Config, db, ddlDB *gorm.DB) *gin.Engine {
 	admin.Use(middleware.SuperOnly())
 	{
 		handler.RegisterEntityAdminRoutes(admin.Group("/entities"), db, ddlDB)
+		handler.RegisterEntityTemplateRoutes(admin, db)
 		handler.RegisterFlowAdminRoutes(admin.Group("/flows"), db)
 		handler.RegisterSystemAdminRoutes(admin.Group("/system"), db)
+		handler.RegisterExternalAdminRoutes(admin.Group("/external-connections"), db)
 	}
 
 	// 旧配置路由作为兼容别名，同样仅超管可用

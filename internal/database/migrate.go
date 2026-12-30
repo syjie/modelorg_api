@@ -47,14 +47,8 @@ func Migrate(db *gorm.DB) error {
 			return err
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			for _, stmt := range strings.Split(string(raw), ";") {
-				stmt = stripSQLComments(stmt)
-				if strings.TrimSpace(stmt) == "" {
-					continue
-				}
-				if err := tx.Exec(stmt).Error; err != nil {
-					return fmt.Errorf("%s: %w", name, err)
-				}
+			if err := tx.Exec(string(raw)).Error; err != nil {
+				return fmt.Errorf("%s: %w", name, err)
 			}
 			return tx.Table("ya_migrations").Create(map[string]any{"name": name}).Error
 		}); err != nil {
@@ -62,17 +56,4 @@ func Migrate(db *gorm.DB) error {
 		}
 	}
 	return nil
-}
-
-// stripSQLComments 去掉以 -- 开头的整行注释（保留行尾注释由 PG 处理）。
-func stripSQLComments(s string) string {
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "--") {
-			continue
-		}
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
 }

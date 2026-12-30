@@ -42,6 +42,7 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 			status int NOT NULL DEFAULT 1,
 			is_deleted smallint NOT NULL DEFAULT 0,
 			master_id bigint NOT NULL DEFAULT 0,
+			sort_no bigint NOT NULL DEFAULT 0,
 			create_uid bigint NOT NULL DEFAULT 0,
 			update_uid bigint NOT NULL DEFAULT 0,
 			create_time timestamptz NOT NULL DEFAULT now(),
@@ -180,13 +181,21 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 			return fmt.Errorf("required field with empty fixed default error = %v, want ErrValidateFailed", err)
 		}
 
-		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"name": ""}, nil); !errors.Is(err, ErrValidateFailed) {
+		recordVersion := func() time.Time {
+			var version time.Time
+			if err := tx.Raw("SELECT update_time FROM "+table+" WHERE id = ?", id).Scan(&version).Error; err != nil {
+				t.Fatalf("load record version: %v", err)
+			}
+			return version
+		}
+
+		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"name": ""}, recordVersion()); !errors.Is(err, ErrValidateFailed) {
 			return fmt.Errorf("clear required name error = %v, want ErrValidateFailed", err)
 		}
-		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"name": " "}, nil); !errors.Is(err, ErrValidateFailed) {
+		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"name": " "}, recordVersion()); !errors.Is(err, ErrValidateFailed) {
 			return fmt.Errorf("blank required name update error = %v, want ErrValidateFailed", err)
 		}
-		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"email": "bad"}, nil); !errors.Is(err, ErrValidateFailed) {
+		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"email": "bad"}, recordVersion()); !errors.Is(err, ErrValidateFailed) {
 			return fmt.Errorf("invalid email update error = %v, want ErrValidateFailed", err)
 		}
 
@@ -199,7 +208,7 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 			"day":     nil,
 			"moment":  nil,
 			"remark":  nil,
-		}, nil); err != nil {
+		}, recordVersion()); err != nil {
 			return err
 		}
 		var cleared struct {
@@ -227,7 +236,7 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{
 			"tags":   []any{"a", "b"},
 			"moment": "2026-12-17 10:00:00+08:00",
-		}, nil); err != nil {
+		}, recordVersion()); err != nil {
 			return err
 		}
 		var tagCount int
@@ -245,6 +254,89 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 	})
 	if err != nil && !errors.Is(err, rollback) {
 		t.Fatalf("record required/default test error = %v", err)
+	}
+}
+
+func TestUpdateRecordOptimisticLockAgainstPostgres(t *testing.T) {
+	db := openEntityTestDB(t)
+	suffix := time.Now().UnixNano()
+	apiName := fmt.Sprintf("record_lock_%d", suffix)
+	table := EntityTableName(apiName)
+	if err := db.Exec(fmt.Sprintf(`CREATE TABLE %s (
+		id bigserial PRIMARY KEY,
+		title varchar(255) NOT NULL DEFAULT '',
+		name varchar(255),
+		owner bigint NOT NULL DEFAULT 0,
+		owner_dept bigint NOT NULL DEFAULT 0,
+		is_deleted smallint NOT NULL DEFAULT 0,
+		create_uid bigint NOT NULL DEFAULT 0,
+		update_uid bigint NOT NULL DEFAULT 0,
+		create_time timestamptz NOT NULL DEFAULT now(),
+		update_time timestamptz NOT NULL DEFAULT now()
+	)`, table)).Error; err != nil {
+		t.Fatalf("create record lock table: %v", err)
+	}
+	e := &model.Entity{
+		Name: "并发更新测试", APIName: apiName, TitleField: "title",
+		Status: model.EntityStatusPublished, AclMode: model.AclModeAll,
+	}
+	if err := db.Create(e).Error; err != nil {
+		t.Fatalf("create record lock entity: %v", err)
+	}
+	fields := []model.EntityField{
+		{EntityID: e.ID, Field: "name", Type: "input", Label: "名称", Status: model.FieldStatusEnabled},
+	}
+	if err := db.Create(&fields).Error; err != nil {
+		t.Fatalf("create record lock fields: %v", err)
+	}
+	version := time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	var recordID int64
+	if err := db.Raw(
+		"INSERT INTO "+table+" (title, name, is_deleted, update_time, create_time) VALUES (?, ?, 0, ?, ?) RETURNING id",
+		"并发记录", "initial", version, version,
+	).Scan(&recordID).Error; err != nil {
+		t.Fatalf("insert record lock row: %v", err)
+	}
+	t.Cleanup(func() {
+		db.Exec("DROP TABLE IF EXISTS " + table)
+		db.Where("entity_id = ?", e.ID).Delete(&model.EntityField{})
+		db.Where("id = ?", e.ID).Delete(&model.Entity{})
+		db.Where("table_name = ? AND pk_id = ?", table, recordID).Delete(&model.SystemLog{})
+	})
+
+	if err := UpdateRecord(db, e, fields, 1, 0, true, recordID, map[string]any{
+		"name": "missing version",
+	}, nil); !errors.Is(err, ErrValidateFailed) {
+		t.Fatalf("missing update_time error = %v, want ErrValidateFailed", err)
+	}
+
+	const attempts = 20
+	start := make(chan struct{})
+	results := make(chan error, attempts)
+	for index := 0; index < attempts; index++ {
+		go func(value string) {
+			<-start
+			results <- UpdateRecord(db, e, fields, 1, 0, true, recordID, map[string]any{
+				"name": value,
+			}, version)
+		}(fmt.Sprintf("value-%d", index))
+	}
+	close(start)
+	successes, conflicts := 0, 0
+	for index := 0; index < attempts; index++ {
+		err := <-results
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrVersionConflict):
+			conflicts++
+		default:
+			t.Fatalf("concurrent update error = %v", err)
+		}
+	}
+	if successes != 1 || conflicts != attempts-1 {
+		t.Fatalf("concurrent update results = %d success, %d conflict; want 1 and %d",
+			successes, conflicts, attempts-1)
 	}
 }
 

@@ -14,7 +14,9 @@ import (
 	"time"
 	"unicode"
 
+	"modelorg-api/internal/formula"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/decimal"
 	"modelorg-api/internal/service/entity"
 
 	"github.com/xuri/excelize/v2"
@@ -97,6 +99,10 @@ func ExportEntity(db *gorm.DB, entityID, uid, deptID int64, isSuper bool, keywor
 	if err := entity.CanAccessEntity(db, detail.Entity, uid, isSuper, "can_view"); err != nil {
 		return nil, err
 	}
+	policy, err := entity.LoadRuntimeFieldPolicyForOperation(db, detail.Entity, detail.Fields, uid, isSuper, "can_view")
+	if err != nil {
+		return nil, err
+	}
 	rows, err := collectExportRows(db, detail, uid, deptID, isSuper, keyword, filters, sortBy)
 	if err != nil {
 		return nil, err
@@ -105,7 +111,16 @@ func ExportEntity(db *gorm.DB, entityID, uid, deptID int64, isSuper bool, keywor
 	if err != nil {
 		return nil, err
 	}
-	columns := buildExportColumns(detail.Fields)
+	columns := buildExportColumns(policy.ReadableFields(detail.Fields))
+	if titleField, ok := fieldByName(detail.Fields, detail.Entity.TitleField); ok && !policy.CanRead(titleField.Field) {
+		visible := columns[:0]
+		for _, column := range columns {
+			if column.Kind != "title" {
+				visible = append(visible, column)
+			}
+		}
+		columns = visible
+	}
 	data, err := buildExportWorkbook(columns, rows, creatorNames, false)
 	if err != nil {
 		return nil, err
@@ -123,7 +138,26 @@ func ExportImportTemplate(db *gorm.DB, entityID, uid int64, isSuper bool) (*Tran
 	if err := entity.CanAccessEntity(db, detail.Entity, uid, isSuper, "can_create"); err != nil {
 		return nil, err
 	}
-	columns := buildExportColumns(detail.Fields)
+	policy, err := entity.LoadRuntimeFieldPolicyForOperation(db, detail.Entity, detail.Fields, uid, isSuper, "can_create")
+	if err != nil {
+		return nil, err
+	}
+	writable := make([]model.EntityField, 0, len(detail.Fields))
+	for _, field := range detail.Fields {
+		if policy.CanWrite(field.Field) && !entity.IsComputedField(field) {
+			writable = append(writable, field)
+		}
+	}
+	columns := buildExportColumns(writable)
+	if titleField, ok := fieldByName(detail.Fields, detail.Entity.TitleField); ok && !policy.CanWrite(titleField.Field) {
+		visible := columns[:0]
+		for _, column := range columns {
+			if column.Kind != "title" {
+				visible = append(visible, column)
+			}
+		}
+		columns = visible
+	}
 	data, err := buildExportWorkbook(columns, nil, nil, true)
 	if err != nil {
 		return nil, err
@@ -268,6 +302,15 @@ func enabledFieldsSorted(fields []model.EntityField) []model.EntityField {
 	return out
 }
 
+func fieldByName(fields []model.EntityField, name string) (model.EntityField, bool) {
+	for _, field := range fields {
+		if field.Field == name {
+			return field, true
+		}
+	}
+	return model.EntityField{}, false
+}
+
 func buildExportWorkbook(columns []exportColumn, rows []map[string]any, creatorNames map[int64]string, requiredStars bool) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
@@ -378,8 +421,8 @@ func formatExportCell(f model.EntityField, v any) string {
 }
 
 func formatNumberCell(v any) string {
-	if n, ok := toFloat64Loose(v); ok {
-		return strconv.FormatFloat(n, 'f', -1, 64)
+	if text, ok := decimal.Normalize(v); ok {
+		return text
 	}
 	return cellString(v)
 }
@@ -428,12 +471,12 @@ func formatLocationExport(v any) string {
 	if !ok {
 		return cellString(v)
 	}
-	lng, okLng := toFloat64Loose(m["lng"])
-	lat, okLat := toFloat64Loose(m["lat"])
+	lng, okLng := decimal.Normalize(m["lng"])
+	lat, okLat := decimal.Normalize(m["lat"])
 	if !okLng || !okLat {
 		return ""
 	}
-	return strconv.FormatFloat(lng, 'f', -1, 64) + "," + strconv.FormatFloat(lat, 'f', -1, 64)
+	return lng + "," + lat
 }
 
 func formatDateExport(v any) string {
@@ -495,44 +538,10 @@ func toBoolLoose(v any) bool {
 		b, ok := parseSwitchCell(string(x))
 		return ok && b
 	default:
-		if n, ok := toFloat64Loose(v); ok {
-			return n != 0
+		if number, ok := decimal.Parse(v); ok {
+			return number.Sign() != 0
 		}
 		return false
-	}
-}
-
-func toFloat64Loose(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case float32:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case int8:
-		return float64(x), true
-	case int16:
-		return float64(x), true
-	case int32:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case uint:
-		return float64(x), true
-	case uint64:
-		return float64(x), true
-	case json.Number:
-		n, err := x.Float64()
-		return n, err == nil
-	case string:
-		n, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return n, err == nil
-	case []byte:
-		n, err := strconv.ParseFloat(strings.TrimSpace(string(x)), 64)
-		return n, err == nil
-	default:
-		return 0, false
 	}
 }
 
@@ -608,7 +617,13 @@ func sanitizeFileName(name string) string {
 
 // buildImportPlan 按表头 label 或 field 匹配启用字段（忽略结尾 *）。
 func buildImportPlan(headers []string, fields []model.EntityField) (*importPlan, error) {
-	enabled := enabledFieldsSorted(fields)
+	allEnabled := enabledFieldsSorted(fields)
+	enabled := make([]model.EntityField, 0, len(allEnabled))
+	for _, field := range allEnabled {
+		if !entity.IsComputedField(field) {
+			enabled = append(enabled, field)
+		}
+	}
 	byField := make(map[string]int, len(enabled))
 	byFieldLower := make(map[string]int, len(enabled))
 	byLabel := make(map[string]int, len(enabled))
@@ -822,7 +837,7 @@ func parseImportRow(plan *importPlan, cells []string, uid, deptID int64) (map[st
 				continue
 			}
 			f := *col.Field
-			if f.Type == "masterDetail" || f.Type == "serial" {
+			if f.Type == "masterDetail" || f.Type == "serial" || entity.IsComputedField(f) {
 				continue
 			}
 			val, err := convertImportCell(f, cell)
@@ -839,7 +854,8 @@ func parseImportRow(plan *importPlan, cells []string, uid, deptID int64) (map[st
 	}
 	for i := range plan.Fields {
 		f := &plan.Fields[i]
-		if !isRequiredField(f) || f.Type == "masterDetail" || f.Type == "serial" {
+		if !isRequiredField(f) || f.Type == "masterDetail" || f.Type == "serial" ||
+			entity.IsComputedField(*f) {
 			continue
 		}
 		if v, ok := data[f.Field]; ok && !isEmptyImportValue(v) {
@@ -860,11 +876,11 @@ func convertImportCell(f model.EntityField, raw string) (any, error) {
 	}
 	switch f.Type {
 	case "number":
-		n, err := strconv.ParseFloat(s, 64)
+		number, err := formula.NormalizeNumber(s)
 		if err != nil {
 			return nil, fmt.Errorf("数字格式不正确：%s", s)
 		}
-		return n, nil
+		return number, nil
 	case "switch":
 		b, ok := parseSwitchCell(s)
 		if !ok {
@@ -992,8 +1008,8 @@ func parseLocationCell(s string) (any, error) {
 	if strings.HasPrefix(s, "{") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(s), &obj); err == nil {
-			lng, okLng := toFloat64Loose(obj["lng"])
-			lat, okLat := toFloat64Loose(obj["lat"])
+			lng, okLng := obj["lng"].(float64)
+			lat, okLat := obj["lat"].(float64)
 			if okLng && okLat {
 				return map[string]any{"lng": lng, "lat": lat}, nil
 			}

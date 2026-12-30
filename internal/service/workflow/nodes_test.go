@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -283,6 +284,47 @@ func TestEvaluateCondition(t *testing.T) {
 	}
 }
 
+func TestEvaluateConditionUsesExactDecimalStrings(t *testing.T) {
+	record := map[string]any{"amount": "9007199254740993"}
+	for _, condition := range []NodeCondition{
+		{Field: "amount", Op: "eq", Value: "9007199254740993"},
+		{Field: "amount", Op: "gt", Value: "9007199254740992"},
+	} {
+		matched, err := EvaluateCondition(&condition, record)
+		if err != nil || !matched {
+			t.Fatalf("EvaluateCondition(%+v) = (%v, %v), want matched", condition, matched, err)
+		}
+	}
+	matched, err := EvaluateCondition(
+		&NodeCondition{Field: "code", Op: "eq", Value: "1"},
+		map[string]any{"code": "01"},
+	)
+	if err != nil || matched {
+		t.Fatalf("numeric-looking text compare = (%v, %v), want false", matched, err)
+	}
+}
+
+func TestNodeConditionDTOKeepsLargeJSONNumberExact(t *testing.T) {
+	var decoded NodeCondition
+	if err := decodeMap(
+		map[string]any{"field": "amount", "op": "gt", "value": json.Number("9007199254740993")},
+		&decoded,
+	); err != nil {
+		t.Fatalf("decodeMap error = %v", err)
+	}
+	value, ok := decoded.Value.(json.Number)
+	if !ok || value.String() != "9007199254740993" {
+		t.Fatalf("condition value = %#v, want exact json.Number", decoded.Value)
+	}
+	matched, err := EvaluateCondition(
+		&decoded,
+		map[string]any{"amount": "9007199254740994"},
+	)
+	if err != nil || !matched {
+		t.Fatalf("large condition comparison = (%v, %v), want true", matched, err)
+	}
+}
+
 func planFixture() []FlowNodeDTO {
 	return []FlowNodeDTO{
 		{NodeKey: "s", Name: "开始", Type: model.FlowNodeTypeStart, Sort: 0},
@@ -488,9 +530,10 @@ func TestPlanErrors(t *testing.T) {
 }
 
 type fakeApproverResolver struct {
-	roleUsers map[int64][]int64
-	leaders   map[int64]int64
-	err       error
+	roleUsers  map[int64][]int64
+	leaders    map[int64]int64
+	leaderErrs map[int64]error
+	err        error
 }
 
 func (f fakeApproverResolver) UsersByRoleIDs(roleIDs []int64) ([]int64, error) {
@@ -508,7 +551,33 @@ func (f fakeApproverResolver) DeptLeader(deptID int64) (int64, error) {
 	if f.err != nil {
 		return 0, f.err
 	}
+	if err := f.leaderErrs[deptID]; err != nil {
+		return 0, err
+	}
 	return f.leaders[deptID], nil
+}
+
+func TestResolveDeptLeadersPropagatesDatabaseError(t *testing.T) {
+	databaseErr := errors.New("database unavailable")
+	resolver := fakeApproverResolver{
+		leaders:    map[int64]int64{7: 11},
+		leaderErrs: map[int64]error{8: databaseErr},
+	}
+	node := &FlowNodeDTO{
+		NodeKey: "approval",
+		NodePropertyJSON: map[string]any{
+			"handlerType":    2,
+			"deptSourceType": 2,
+			"customDepts": []any{
+				map[string]any{"deptId": float64(7)},
+				map[string]any{"deptId": float64(8)},
+			},
+		},
+	}
+	ids, err := resolveNodeApprovers(node, 100, 7, nil, resolver)
+	if !errors.Is(err, databaseErr) || len(ids) != 0 {
+		t.Fatalf("ids = %v error = %v, want database error", ids, err)
+	}
 }
 
 func TestResolveApprovers(t *testing.T) {
@@ -645,6 +714,110 @@ func TestPlanConditionFallbackNotNodeToFirst(t *testing.T) {
 			t.Fatalf("approval = %+v, want high", plan.Approval)
 		}
 	})
+}
+
+func TestConditionGroupTraceUsesStableWeightOrder(t *testing.T) {
+	prop := map[string]any{
+		"groupConditions": []any{
+			map[string]any{
+				"groupId": "late", "weight": 20, "targetNodeId": "late_target",
+				"conditionList": []any{
+					map[string]any{"field": "amount", "op": "gt", "value": float64(0)},
+				},
+			},
+			map[string]any{
+				"groupId": "tie_first", "weight": 10, "targetNodeId": "first_target",
+				"conditionList": []any{
+					map[string]any{"field": "amount", "op": "gt", "value": float64(0)},
+				},
+			},
+			map[string]any{
+				"groupId": "middle", "weight": 15, "targetNodeId": "middle_target",
+				"conditionList": []any{
+					map[string]any{"field": "amount", "op": "gt", "value": float64(0)},
+				},
+			},
+			map[string]any{
+				"groupId": "tie_later", "weight": 10, "targetNodeId": "tie_target",
+				"conditionList": []any{
+					map[string]any{"field": "amount", "op": "gt", "value": float64(0)},
+				},
+			},
+		},
+	}
+
+	target, handled, trace, defaultReason, err := evaluateConditionGroupsDetailed(
+		prop, map[string]any{"amount": float64(5000.01)}, "condition",
+	)
+	if err != nil {
+		t.Fatalf("evaluateConditionGroupsDetailed error = %v", err)
+	}
+	if !handled || target != "first_target" || defaultReason != "" {
+		t.Fatalf("result = target %q handled %v reason %q", target, handled, defaultReason)
+	}
+	if len(trace) != 4 {
+		t.Fatalf("trace length = %d, want 4", len(trace))
+	}
+	wantKeys := []string{"tie_first", "tie_later", "middle", "late"}
+	for index, wantKey := range wantKeys {
+		if trace[index].GroupKey != wantKey {
+			t.Fatalf("trace[%d].GroupKey = %q, want %q", index, trace[index].GroupKey, wantKey)
+		}
+	}
+	if !trace[0].Executed || !trace[0].Matched || trace[0].Target != "first_target" {
+		t.Fatalf("first trace = %+v", trace[0])
+	}
+	for index := 1; index < len(trace); index++ {
+		item := trace[index]
+		if item.Executed || item.Matched || item.Target != "" {
+			t.Fatalf("trace[%d] should be not executed: %+v", index, item)
+		}
+	}
+	if trace[1].Weight != 10 || trace[3].Weight != 20 {
+		t.Fatalf("trace weights lost after match: %+v", trace)
+	}
+}
+
+func TestPlanTransitionsIncludeDefaultReason(t *testing.T) {
+	nodes := []FlowNodeDTO{
+		{NodeKey: "start", Name: "开始", Type: model.FlowNodeTypeStart, Sort: 0},
+		{
+			NodeKey: "condition", Name: "判断", Type: model.FlowNodeTypeCondition, Sort: 1,
+			NodePropertyJSON: map[string]any{
+				"defaultTransitionNodeId": "fallback",
+				"groupConditions": []any{
+					map[string]any{
+						"groupId": "high", "weight": 1, "targetNodeId": "high",
+						"conditionList": []any{
+							map[string]any{"field": "amount", "op": "gt", "value": float64(5000)},
+						},
+					},
+				},
+			},
+		},
+		{NodeKey: "high", Name: "高额", Type: model.FlowNodeTypeApproval, Sort: 2, ApproverType: model.ApproverTypeUser, ApproverIDsJSON: []int64{1}},
+		{NodeKey: "fallback", Name: "默认", Type: model.FlowNodeTypeApproval, Sort: 3, ApproverType: model.ApproverTypeUser, ApproverIDsJSON: []int64{2}},
+		{NodeKey: "end", Name: "结束", Type: model.FlowNodeTypeEnd, Sort: 4},
+	}
+
+	plan, err := planFromStartWithTransitions(nodes, map[string]any{"amount": float64(5000)})
+	if err != nil {
+		t.Fatalf("planFromStartWithTransitions error = %v", err)
+	}
+	if plan.Result.Approval == nil || plan.Result.Approval.NodeKey != "fallback" {
+		t.Fatalf("approval = %+v, want fallback", plan.Result.Approval)
+	}
+	if len(plan.Transitions) != 2 {
+		t.Fatalf("transitions = %+v, want start and condition edges", plan.Transitions)
+	}
+	conditionEdge := plan.Transitions[1]
+	if conditionEdge.From != "condition" || conditionEdge.To != "fallback" ||
+		!conditionEdge.DefaultUsed || conditionEdge.DefaultReason == "" {
+		t.Fatalf("condition transition = %+v", conditionEdge)
+	}
+	if len(conditionEdge.Groups) != 1 || !conditionEdge.Groups[0].Executed || conditionEdge.Groups[0].Matched {
+		t.Fatalf("condition trace = %+v", conditionEdge.Groups)
+	}
 }
 
 func TestResolveNodeApproversFormMembers(t *testing.T) {

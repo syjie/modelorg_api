@@ -3,7 +3,6 @@ package handler
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"strconv"
 
@@ -46,15 +45,24 @@ func flowErrCode(err error) int {
 		errors.Is(err, workflow.ErrDefinitionStatusConflict),
 		errors.Is(err, workflow.ErrStateConflict),
 		errors.Is(err, workflow.ErrInstancePaused),
+		errors.Is(err, workflow.ErrNodeExecutionRequiresRetry),
 		errors.Is(err, workflow.ErrTaskNotCurrent),
 		errors.Is(err, workflow.ErrNoApproverResolved),
 		errors.Is(err, workflow.ErrDeptLeaderNotFound),
 		errors.Is(err, workflow.ErrFlowNoNextNode),
 		errors.Is(err, workflow.ErrFlowLoop),
+		errors.Is(err, workflow.ErrInstanceRequestConflict),
+		errors.Is(err, workflow.ErrActionRequestConflict),
 		errors.Is(err, entity.ErrVersionConflict),
+		errors.Is(err, entity.ErrDesignDraftRequired),
+		errors.Is(err, entity.ErrMasterDetailOwnership),
+		errors.Is(err, entity.ErrMasterDetailIdempotency),
+		errors.Is(err, entity.ErrUniqueConflict),
 		errors.Is(err, entity.ErrTypeImmutable),
 		errors.Is(err, entity.ErrFieldNameImmutable),
-		errors.Is(err, entity.ErrEntityNotPublished):
+		errors.Is(err, entity.ErrEntityNotPublished),
+		errors.Is(err, entity.ErrFieldInUse),
+		errors.Is(err, entity.ErrEntityInUse):
 		return 409
 	default:
 		return 400
@@ -62,6 +70,13 @@ func flowErrCode(err error) int {
 }
 
 func flowErr(c *gin.Context, err error) {
+	var versionConflict *entity.MasterDetailVersionConflict
+	if errors.As(err, &versionConflict) {
+		response.ErrorWithData(
+			c, 409, err.Error(), versionConflict.Data(),
+		)
+		return
+	}
 	var validationErr *workflow.FlowValidationError
 	if errors.As(err, &validationErr) {
 		response.ErrorWithData(c, flowErrCode(err), err.Error(), validationErr.Data())
@@ -71,10 +86,7 @@ func flowErr(c *gin.Context, err error) {
 }
 
 func bindOptionalFlowJSON(c *gin.Context, dst any) error {
-	if err := c.ShouldBindJSON(dst); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	return nil
+	return bindOptionalJSONUseNumber(c, dst)
 }
 
 func flowPathInt64(c *gin.Context, name string) (int64, error) {
@@ -106,7 +118,7 @@ func flowActor(c *gin.Context) workflow.Actor {
 func FlowDefinitionCreate(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req workflow.CreateDefinitionInput
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
@@ -213,7 +225,7 @@ func FlowRuntimeDefinitionDetail(db *gorm.DB) gin.HandlerFunc {
 			flowErr(c, err)
 			return
 		}
-		result, err := workflow.GetDefinitionDetail(db, id)
+		result, err := workflow.GetRuntimeDefinitionDetail(db, flowActor(c), id)
 		if err != nil {
 			flowErr(c, err)
 			return
@@ -302,7 +314,7 @@ func FlowDefinitionUpdate(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		var req workflow.UpdateDefinitionInput
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
@@ -324,7 +336,7 @@ func FlowDefinitionSaveDesign(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		var req workflow.SaveDefinitionDesignInput
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
@@ -348,7 +360,7 @@ func FlowDefinitionSaveNodes(db *gorm.DB) gin.HandlerFunc {
 		var req struct {
 			Nodes []workflow.FlowNodeDTO `json:"nodes"`
 		}
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
@@ -367,6 +379,20 @@ func FlowDefinitionPublish(db *gorm.DB) gin.HandlerFunc {
 		id, err := flowPathInt64(c, "id")
 		if err != nil {
 			response.Error(c, 400, err.Error())
+			return
+		}
+		var request workflow.DraftReleaseInput
+		if err := bindOptionalFlowJSON(c, &request); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		if request != (workflow.DraftReleaseInput{}) {
+			release, err := workflow.PublishFlowDraft(db, flowActor(c), id, request)
+			if err != nil {
+				flowErr(c, err)
+				return
+			}
+			response.OK(c, release)
 			return
 		}
 		result, err := workflow.PublishDefinition(db, flowActor(c), id)
@@ -401,10 +427,6 @@ func FlowInstanceCreate(db *gorm.DB) gin.HandlerFunc {
 		id, err := flowPathInt64(c, "id")
 		if err != nil {
 			response.Error(c, 400, err.Error())
-			return
-		}
-		if err := system.CheckRuntimeFlowAccess(db, systemActor(c), id); err != nil {
-			flowErr(c, err)
 			return
 		}
 		var req workflow.CreateInstanceInput
@@ -630,6 +652,35 @@ func FlowInstanceResume(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// FlowNodeExecutionRetry 安全重试失败的异步节点或确认外部结果对账。
+func FlowNodeExecutionRetry(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		instanceID, err := flowPathInt64(c, "id")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		executionID, err := flowPathInt64(c, "executionId")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		var req workflow.RetryNodeExecutionInput
+		if err := bindOptionalFlowJSON(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		result, err := workflow.RetryFlowNodeExecution(
+			db, flowActor(c), instanceID, executionID, req,
+		)
+		if err != nil {
+			flowErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
 // FlowInstanceUrge 催办当前待办任务。
 func FlowInstanceUrge(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -752,8 +803,112 @@ func FlowReconcile(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// FlowDefinitionValidate 对未保存设计副本执行服务端全量检查。
+func FlowDefinitionValidate(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := flowPathInt64(c, "id")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		var req workflow.DesignCheckInput
+		if err := bindJSONUseNumber(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		result, err := workflow.ValidateFlowDesign(db, flowActor(c), id, req)
+		if err != nil {
+			flowErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
+// FlowDefinitionPreview 基于未保存设计返回权限过滤后的试填预览。
+func FlowDefinitionPreview(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := flowPathInt64(c, "id")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		var req workflow.PreviewInput
+		if err := bindJSONUseNumber(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		result, err := workflow.PreviewFlowDesign(db, flowActor(c), id, req)
+		if err != nil {
+			flowErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
+// FlowDefinitionPreviewLookupCandidates 返回预览身份与当前操作者权限交集的查找候选。
+func FlowDefinitionPreviewLookupCandidates(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := flowPathInt64(c, "id")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		var req workflow.PreviewLookupInput
+		if err := bindOptionalFlowJSON(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		result, err := workflow.PreviewFlowLookupCandidates(
+			db, flowActor(c), id, req,
+		)
+		if err != nil {
+			flowErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
+// FlowDefinitionSimulate 基于未保存设计副本执行只读流程推演。
+func FlowDefinitionSimulate(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := flowPathInt64(c, "id")
+		if err != nil {
+			response.Error(c, 400, err.Error())
+			return
+		}
+		var req workflow.FlowSimulationInput
+		if err := bindJSONUseNumber(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		result, err := workflow.SimulateFlow(db, flowActor(c), id, req)
+		if err != nil {
+			flowErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
+// FlowFormulaEvaluate 使用受限引擎试算未保存的表单公式。
+func FlowFormulaEvaluate() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var req workflow.FormulaEvaluateInput
+		if err := bindJSONUseNumber(c, &req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		response.OK(c, workflow.EvaluateFormulaPreview(req))
+	}
+}
+
 // RegisterFlowAdminRoutes 注册管理端流程配置路由（期望已挂载超管中间件）。
 func RegisterFlowAdminRoutes(admin *gin.RouterGroup, db *gorm.DB) {
+	registerFlowDraftRoutes(admin.Group("/definitions/:id"), db)
+	registerFlowTemplates(admin.Group("/templates"), db)
 	admin.POST("/reconcile", FlowReconcile(db))
 	admin.POST("/definitions", FlowDefinitionCreate(db))
 	admin.GET("/definitions", FlowDefinitionList(db))
@@ -764,6 +919,11 @@ func RegisterFlowAdminRoutes(admin *gin.RouterGroup, db *gorm.DB) {
 	admin.PUT("/definitions/:id", FlowDefinitionUpdate(db))
 	admin.PUT("/definitions/:id/design", FlowDefinitionSaveDesign(db))
 	admin.PUT("/definitions/:id/nodes", FlowDefinitionSaveNodes(db))
+	admin.POST("/definitions/:id/validate", FlowDefinitionValidate(db))
+	admin.POST("/definitions/:id/preview", FlowDefinitionPreview(db))
+	admin.POST("/definitions/:id/preview/lookup", FlowDefinitionPreviewLookupCandidates(db))
+	admin.POST("/definitions/:id/simulate", FlowDefinitionSimulate(db))
+	admin.POST("/definitions/:id/formulas/evaluate", FlowFormulaEvaluate())
 	admin.POST("/definitions/:id/publish", FlowDefinitionPublish(db))
 	admin.POST("/definitions/:id/offline", FlowDefinitionOffline(db))
 }
@@ -778,6 +938,8 @@ func RegisterFlowLegacyAdminRoutes(legacy *gin.RouterGroup, db *gorm.DB) {
 	legacy.PUT("/flow/definitions/:id", FlowDefinitionUpdate(db))
 	legacy.PUT("/flow/definitions/:id/design", FlowDefinitionSaveDesign(db))
 	legacy.PUT("/flow/definitions/:id/nodes", FlowDefinitionSaveNodes(db))
+	legacy.POST("/flow/definitions/:id/validate", FlowDefinitionValidate(db))
+	legacy.POST("/flow/definitions/:id/preview", FlowDefinitionPreview(db))
 	legacy.POST("/flow/definitions/:id/publish", FlowDefinitionPublish(db))
 	legacy.POST("/flow/definitions/:id/offline", FlowDefinitionOffline(db))
 }
@@ -797,6 +959,7 @@ func RegisterFlowAppRoutes(authed *gin.RouterGroup, db *gorm.DB) {
 	authed.POST("/flow/instances/:id/withdraw", FlowInstanceWithdraw(db))
 	authed.POST("/flow/instances/:id/pause", FlowInstancePause(db))
 	authed.POST("/flow/instances/:id/resume", FlowInstanceResume(db))
+	authed.POST("/flow/instances/:id/executions/:executionId/retry", FlowNodeExecutionRetry(db))
 	authed.POST("/flow/instances/:id/urge", FlowInstanceUrge(db))
 	authed.POST("/flow/instances/:id/close", FlowInstanceClose(db))
 	authed.POST("/flow/instances/:id/comments", FlowInstanceComment(db))

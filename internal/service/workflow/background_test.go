@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,7 +204,8 @@ func TestFlowWorkerAgainstPostgres(t *testing.T) {
 			return err
 		}
 		if len(msgs) != 1 || msgs[0].Type != model.MessageTypeTodo ||
-			msgs[0].Title != "审批超时：超时测试实例" {
+			msgs[0].Title != "审批任务已超时" ||
+			strings.Contains(msgs[0].Content, "超时测试实例") {
 			t.Fatalf("timeout messages = %+v", msgs)
 		}
 		var audits []model.SystemLog

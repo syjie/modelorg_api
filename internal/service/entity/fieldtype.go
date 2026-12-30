@@ -1,6 +1,7 @@
 package entity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 )
 
 // 字段类型白名单（实体列类型，覆盖表单设计器全部数据控件）。
@@ -22,7 +24,7 @@ var FieldTypes = []string{
 // 系统标准列：每张实体表统一携带，不允许业务字段占用。
 var systemColumns = []string{
 	"id", "title", "owner", "owner_dept", "status", "is_deleted", "master_id",
-	"create_uid", "update_uid", "create_time", "update_time",
+	"sort_no", "create_uid", "update_uid", "create_time", "update_time",
 }
 
 var (
@@ -208,6 +210,12 @@ func toInt(v any) (int, error) {
 		return int(x), nil
 	case float64:
 		return int(x), nil
+	case json.Number:
+		n, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		return int(n), nil
 	case string:
 		return strconv.Atoi(x)
 	default:
@@ -272,6 +280,11 @@ func ResolveFixedDefaultValue(props map[string]any) (any, bool) {
 
 // ComputeDefault 计算字段默认值；无默认值返回 nil。
 func ComputeDefault(f *model.EntityField, uid, deptID int64) any {
+	return ComputeDefaultAt(f, uid, deptID, apptime.Now())
+}
+
+// ComputeDefaultAt 使用固定业务时间计算字段默认值。
+func ComputeDefaultAt(f *model.EntityField, uid, deptID int64, now time.Time) any {
 	source, ok := NormalizeDefaultSource(f.DefaultSource)
 	if !ok {
 		return nil
@@ -287,15 +300,15 @@ func ComputeDefault(f *model.EntityField, uid, deptID int64) any {
 	case DefaultSourceDept, DefaultSourceFillerDept:
 		return defaultIDValue(f, deptID)
 	case DefaultSourceDate:
-		return time.Now().Format("2006-01-02")
+		return now.In(apptime.Location).Format("2006-01-02")
 	case DefaultSourceDatePrev:
-		return time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+		return now.In(apptime.Location).AddDate(0, 0, -1).Format("2006-01-02")
 	case DefaultSourceDateNext:
-		return time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+		return now.In(apptime.Location).AddDate(0, 0, 1).Format("2006-01-02")
 	case DefaultSourceTime:
-		return time.Now().Format("15:04:05")
+		return now.In(apptime.Location).Format("15:04:05")
 	case DefaultSourceDatetime:
-		return time.Now()
+		return now.In(apptime.Location)
 	default:
 		return nil
 	}

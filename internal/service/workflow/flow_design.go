@@ -1,12 +1,12 @@
 package workflow
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/jsoncodec"
 )
 
 // 流程设计节点数值类型（与参考项目前端一致）。
@@ -15,6 +15,13 @@ const (
 	FlowNodeTypeNumCondition = 3
 	FlowNodeTypeNumApproval  = 4
 	FlowNodeTypeNumCC        = 6
+	FlowNodeTypeNumHandle    = 8
+	FlowNodeTypeNumUpdate    = 9
+	FlowNodeTypeNumFork      = 10
+	FlowNodeTypeNumJoin      = 11
+	FlowNodeTypeNumDelay     = 12
+	FlowNodeTypeNumSubflow   = 13
+	FlowNodeTypeNumExternal  = 14
 	FlowNodeTypeNumEnd       = 99
 )
 
@@ -23,6 +30,13 @@ var flowNodeTypeNumToName = map[int]string{
 	FlowNodeTypeNumCondition: model.FlowNodeTypeCondition,
 	FlowNodeTypeNumApproval:  model.FlowNodeTypeApproval,
 	FlowNodeTypeNumCC:        model.FlowNodeTypeCC,
+	FlowNodeTypeNumHandle:    model.FlowNodeTypeHandle,
+	FlowNodeTypeNumUpdate:    model.FlowNodeTypeUpdate,
+	FlowNodeTypeNumFork:      model.FlowNodeTypeFork,
+	FlowNodeTypeNumJoin:      model.FlowNodeTypeJoin,
+	FlowNodeTypeNumDelay:     model.FlowNodeTypeDelay,
+	FlowNodeTypeNumSubflow:   model.FlowNodeTypeSubflow,
+	FlowNodeTypeNumExternal:  model.FlowNodeTypeExternal,
 	FlowNodeTypeNumEnd:       model.FlowNodeTypeEnd,
 }
 
@@ -33,6 +47,13 @@ var flowNodeTypeNameToNum = map[string]int{
 	model.FlowNodeTypeCC:        FlowNodeTypeNumCC,
 	"copy":                      FlowNodeTypeNumCC,
 	"copyer":                    FlowNodeTypeNumCC,
+	model.FlowNodeTypeHandle:    FlowNodeTypeNumHandle,
+	model.FlowNodeTypeUpdate:    FlowNodeTypeNumUpdate,
+	model.FlowNodeTypeFork:      FlowNodeTypeNumFork,
+	model.FlowNodeTypeJoin:      FlowNodeTypeNumJoin,
+	model.FlowNodeTypeDelay:     FlowNodeTypeNumDelay,
+	model.FlowNodeTypeSubflow:   FlowNodeTypeNumSubflow,
+	model.FlowNodeTypeExternal:  FlowNodeTypeNumExternal,
 	model.FlowNodeTypeEnd:       FlowNodeTypeNumEnd,
 }
 
@@ -130,7 +151,7 @@ func normalizeNodePropertyValue(v any) (map[string]any, error) {
 			return map[string]any{}, nil
 		}
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(text), &obj); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(text), &obj); err != nil {
 			return nil, fmt.Errorf("%w：nodeProperty 不是合法 JSON 对象", ErrFlowJSONInvalid)
 		}
 		return obj, nil
@@ -259,6 +280,16 @@ func normalizeFieldPermissions(v any, nodeTypeNum int) ([]map[string]any, error)
 		normalized["perm"] = perm
 		normalized["hidden"] = perm == "H"
 		normalized["editable"] = perm == "E"
+		allowCreate, hasAllowCreate := boolOf(m["allowCreate"])
+		if !hasAllowCreate {
+			allowCreate, hasAllowCreate = boolOf(m["allow_create"])
+		}
+		delete(normalized, "allow_create")
+		if hasAllowCreate {
+			normalized["allowCreate"] = allowCreate
+		} else {
+			delete(normalized, "allowCreate")
+		}
 		out = append(out, normalized)
 	}
 	return out, nil
@@ -400,7 +431,7 @@ func normalizeFlowLineShapeValue(value any) (string, error) {
 }
 
 func normalizeFlowNodeProperty(nodeTypeNum int, prop map[string]any, nodeTo []string) (map[string]any, error) {
-	out := cloneJSONValue(prop).(map[string]any)
+	out := sanitizeSensitiveFlowNodePropertyMap(prop)
 	for _, key := range []string{"transitionLineShape", "defaultTransitionLineShape"} {
 		if raw, exists := out[key]; exists {
 			if raw == nil {
@@ -422,7 +453,7 @@ func normalizeFlowNodeProperty(nodeTypeNum int, prop map[string]any, nodeTo []st
 		out["fieldPrems"] = normalized
 	}
 	switch nodeTypeNum {
-	case FlowNodeTypeNumApproval:
+	case FlowNodeTypeNumApproval, FlowNodeTypeNumHandle:
 		if raw, exists := out["handlerType"]; exists && raw != nil {
 			handlerType, ok := intOf(raw)
 			if !ok || (handlerType != 1 && handlerType != 2 && handlerType != 3 && handlerType != 4 && handlerType != 6) {
@@ -557,8 +588,96 @@ func normalizeFlowNodeProperty(nodeTypeNum int, prop map[string]any, nodeTo []st
 				out[key] = list
 			}
 		}
+	case FlowNodeTypeNumExternal:
+		cleaned, err := sanitizeExternalFlowNodeProperty(out)
+		if err != nil {
+			return nil, err
+		}
+		out = cleaned
 	}
 	return out, nil
+}
+
+func sanitizeFlowNodeProperty(nodeTypeNum int, prop map[string]any) (map[string]any, error) {
+	if prop == nil {
+		return nil, nil
+	}
+	if nodeTypeNum == FlowNodeTypeNumExternal {
+		return sanitizeExternalFlowNodeProperty(prop)
+	}
+	return sanitizeSensitiveFlowNodePropertyMap(prop), nil
+}
+
+func sanitizeExternalFlowNodeProperty(prop map[string]any) (map[string]any, error) {
+	rawConfig := firstNonNilValue(
+		prop["externalRequestConfig"], prop["external_request_config"],
+	)
+	normalizedConfig, err := normalizeFlowExternalRequestConfigValue(rawConfig)
+	if err != nil {
+		return nil, err
+	}
+	cleaned := make(map[string]any)
+	for _, key := range []string{
+		"fieldPrems", "transitionLineShape", "defaultTransitionLineShape",
+	} {
+		if value, exists := prop[key]; exists {
+			cleaned[key] = sanitizeSensitiveFlowNodePropertyValue(value)
+		}
+	}
+	if rawConfig != nil {
+		cleaned["externalRequestConfig"] = normalizedConfig
+	}
+	return cleaned, nil
+}
+
+func sanitizeSensitiveFlowNodePropertyMap(prop map[string]any) map[string]any {
+	cleaned := make(map[string]any, len(prop))
+	for key, value := range prop {
+		if sensitiveFlowNodePropertyKey(key) {
+			continue
+		}
+		cleaned[key] = sanitizeSensitiveFlowNodePropertyValue(value)
+	}
+	return cleaned
+}
+
+func sanitizeSensitiveFlowNodePropertyValue(value any) any {
+	switch typed := cloneJSONValue(value).(type) {
+	case map[string]any:
+		return sanitizeSensitiveFlowNodePropertyMap(typed)
+	case []any:
+		for index := range typed {
+			typed[index] = sanitizeSensitiveFlowNodePropertyValue(typed[index])
+		}
+		return typed
+	case []map[string]any:
+		for index := range typed {
+			typed[index] = sanitizeSensitiveFlowNodePropertyMap(typed[index])
+		}
+		return typed
+	default:
+		return typed
+	}
+}
+
+func sensitiveFlowNodePropertyKey(key string) bool {
+	normalized := strings.NewReplacer(
+		"_", "", "-", "", " ", "",
+	).Replace(strings.ToLower(strings.TrimSpace(key)))
+	for _, marker := range []string{
+		"credential", "password", "passwd", "secret", "token",
+		"authorization", "apikey",
+	} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	switch normalized {
+	case "requestbody", "responsebody", "rawbody", "headers", "header", "payload", "body":
+		return true
+	default:
+		return false
+	}
 }
 
 // normalizeFlowJSON 归一化 flow_json：数字/字符串节点类型、nodeTo、nodeProperty、自动补结束节点。
@@ -572,7 +691,7 @@ func normalizeFlowJSON(raw any) ([]map[string]any, error) {
 			return []map[string]any{}, nil
 		}
 		var decoded any
-		if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(text), &decoded); err != nil {
 			return nil, fmt.Errorf("%w：flow_json 不是合法 JSON", ErrFlowJSONInvalid)
 		}
 		raw = decoded
@@ -591,6 +710,11 @@ func normalizeFlowJSON(raw any) ([]map[string]any, error) {
 		for i := range x {
 			items[i] = x[i]
 		}
+	case model.JSONArray:
+		items = make([]any, len(x))
+		for i := range x {
+			items[i] = x[i]
+		}
 	default:
 		return nil, fmt.Errorf("%w：flow_json 必须是数组", ErrFlowJSONInvalid)
 	}
@@ -602,7 +726,7 @@ func normalizeFlowJSON(raw any) ([]map[string]any, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w：第 %d 个节点不是对象", ErrFlowJSONInvalid, index+1)
 		}
-		node := cloneJSONValue(rawNode).(map[string]any)
+		node := sanitizeSensitiveFlowNodePropertyMap(rawNode)
 		nodeID := firstString(node, "nodeId", "nodeKey")
 		if nodeID == "" {
 			return nil, fmt.Errorf("%w：第 %d 个节点缺少 nodeId", ErrFlowJSONInvalid, index+1)
@@ -644,6 +768,8 @@ func normalizeFlowJSON(raw any) ([]map[string]any, error) {
 		}
 		if len(prop) > 0 {
 			node["nodeProperty"] = prop
+		} else {
+			delete(node, "nodeProperty")
 		}
 		if nodeTypeNum == FlowNodeTypeNumCondition {
 			if targets := conditionGroupTargets(prop); len(targets) > 0 {
@@ -814,15 +940,38 @@ func flowNodeRefFromDTO(node FlowNodeDTO) FlowValidationNode {
 }
 
 func flowNodeOutgoingTargets(node map[string]any) []string {
-	if flowNodeTypeOf(node) != FlowNodeTypeNumCondition {
-		return normalizeNodeToValue(node["nodeTo"])
+	if flowNodeTypeOf(node) == FlowNodeTypeNumCondition {
+		prop := flowNodePropertyOf(node)
+		targets := conditionGroupTargets(prop)
+		if len(targets) > 0 {
+			return targets
+		}
 	}
-	prop := flowNodePropertyOf(node)
-	targets := conditionGroupTargets(prop)
-	if len(targets) > 0 {
-		return targets
+	targets := append([]string{}, normalizeNodeToValue(node["nodeTo"])...)
+	if flowNodeTypeOf(node) == FlowNodeTypeNumSubflow {
+		prop := flowNodePropertyOf(node)
+		configMap, _ := asMap(firstNonNilValue(
+			prop["subflowConfig"], prop["subflow_config"],
+		))
+		for _, key := range []string{
+			"rejectNextNodeId", "onReject", "reject_next_node_id", "on_reject",
+			"closeNextNodeId", "onClose", "close_next_node_id", "on_close",
+			"timeoutNextNodeId", "onTimeout", "timeout_next_node_id", "on_timeout",
+		} {
+			if target := strings.TrimSpace(firstString(configMap, key)); target != "" {
+				targets = append(targets, target)
+			}
+		}
 	}
-	return normalizeNodeToValue(node["nodeTo"])
+	if flowNodeTypeOf(node) == FlowNodeTypeNumExternal {
+		prop := flowNodePropertyOf(node)
+		if config, err := flowExternalRequestActionConfig(prop); err == nil {
+			if target := config.failureRoute(); target != "" {
+				targets = append(targets, target)
+			}
+		}
+	}
+	return normalizeNodeToValue(targets)
 }
 
 func validateApprovalNodeProperty(
@@ -1001,7 +1150,7 @@ func validateFlowJSONWithMode(nodes []map[string]any, formFields map[string]stri
 		switch typ {
 		case FlowNodeTypeNumStart:
 			startCount++
-		case FlowNodeTypeNumApproval:
+		case FlowNodeTypeNumApproval, FlowNodeTypeNumHandle:
 			approvalCount++
 		case FlowNodeTypeNumEnd:
 			endCount++
@@ -1177,7 +1326,7 @@ func validateFlowJSONWithMode(nodes []map[string]any, formFields map[string]stri
 					}
 				}
 			}
-		case FlowNodeTypeNumApproval:
+		case FlowNodeTypeNumApproval, FlowNodeTypeNumHandle:
 			if err := validateApprovalNodeProperty(prop, formFields, nodeID, publish); err != nil {
 				return newFlowValidationError(err, "approval_config", ref)
 			}
@@ -1310,7 +1459,20 @@ func validateFlowJSONWithMode(nodes []map[string]any, formFields map[string]stri
 			)
 		}
 	}
+	if dtoNodes, err := flowNodeDTOsFromFlowJSON(nodes); err == nil {
+		if err := validateParallelFlowGraph(dtoNodes); err != nil {
+			return newFlowValidationError(err, "parallel_structure", flowNodeRefs(nodes)...)
+		}
+	}
 	return nil
+}
+
+func flowNodeRefs(nodes []map[string]any) []FlowValidationNode {
+	refs := make([]FlowValidationNode, 0, len(nodes))
+	for _, node := range nodes {
+		refs = append(refs, flowNodeRef(node))
+	}
+	return refs
 }
 
 func approverConfigFromProperty(prop map[string]any, allowEmpty bool) (string, []int64) {
@@ -1559,7 +1721,7 @@ func flowNodeDTOsFromFlowJSON(nodes []map[string]any) ([]FlowNodeDTO, error) {
 		switch nodeTypeNum {
 		case FlowNodeTypeNumStart:
 			// 发起节点无审批人配置。
-		case FlowNodeTypeNumApproval:
+		case FlowNodeTypeNumApproval, FlowNodeTypeNumHandle:
 			dto.ApproverType, dto.ApproverIDsJSON = approverConfigFromProperty(prop, true)
 		case FlowNodeTypeNumCC:
 			ccProp := cloneJSONValue(prop).(map[string]any)
@@ -1650,7 +1812,11 @@ func flowJSONFromNodes(nodes []FlowNodeDTO) []map[string]any {
 		to := normalizeNodeToValue(firstNonNil(edge["nodeTo"]))
 		settings := settingsOf(node)
 		fallbackNext := nextByIndex(index)
-		if nodeTypeNum != FlowNodeTypeNumCondition {
+		if nodeTypeNum == FlowNodeTypeNumFork {
+			if len(to) == 0 && strings.TrimSpace(settings.NextNodeKey) != "" {
+				to = []string{strings.TrimSpace(settings.NextNodeKey)}
+			}
+		} else if nodeTypeNum != FlowNodeTypeNumCondition {
 			if strings.TrimSpace(settings.NextNodeKey) != "" {
 				to = []string{strings.TrimSpace(settings.NextNodeKey)}
 			} else if len(to) == 0 && fallbackNext != "" {
@@ -1678,10 +1844,10 @@ func flowJSONFromNodes(nodes []FlowNodeDTO) []map[string]any {
 			}
 		}
 		switch nodeTypeNum {
-		case FlowNodeTypeNumApproval, FlowNodeTypeNumCC:
+		case FlowNodeTypeNumApproval, FlowNodeTypeNumHandle, FlowNodeTypeNumCC:
 			applyApproverConfigForOutput(prop, node, nodeTypeNum)
 		}
-		if nodeTypeNum == FlowNodeTypeNumApproval {
+		if nodeTypeNum == FlowNodeTypeNumApproval || nodeTypeNum == FlowNodeTypeNumHandle {
 			if settings.TimeoutHours > 0 {
 				prop["timeoutHours"] = settings.TimeoutHours
 				delete(prop, "timeout_hours")
@@ -1789,7 +1955,11 @@ func effectiveFlowJSON(def *model.FlowDefinition, nodes []FlowNodeDTO) []map[str
 func normalizeFlowJSONForOutput(raw []map[string]any) []map[string]any {
 	normalized, err := normalizeFlowJSON(raw)
 	if err != nil {
-		return raw
+		fallback := make([]map[string]any, len(raw))
+		for index := range raw {
+			fallback[index] = sanitizeSensitiveFlowNodePropertyMap(raw[index])
+		}
+		return fallback
 	}
 	return normalized
 }
@@ -1921,29 +2091,83 @@ func evaluateConditionGroup(group map[string]any, record map[string]any) (bool, 
 }
 
 func evaluateConditionGroups(prop map[string]any, record map[string]any, nodeKey string) (string, bool, error) {
+	target, handled, _, _, err := evaluateConditionGroupsDetailed(prop, record, nodeKey)
+	return target, handled, err
+}
+
+type conditionGroupTrace struct {
+	GroupKey string
+	Weight   int
+	Matched  bool
+	Executed bool
+	Target   string
+}
+
+func evaluateConditionGroupsDetailed(
+	prop map[string]any,
+	record map[string]any,
+	nodeKey string,
+) (string, bool, []conditionGroupTrace, string, error) {
 	groups := normalizeGroupsSafe(prop["groupConditions"])
 	if len(groups) == 0 {
-		return "", false, nil
+		return "", false, nil, "", nil
 	}
 	sort.SliceStable(groups, func(i, j int) bool {
 		wi, _ := intOf(groups[i]["weight"])
 		wj, _ := intOf(groups[j]["weight"])
 		return wi < wj
 	})
-	for _, group := range groups {
+	trace := make([]conditionGroupTrace, len(groups))
+	for index, group := range groups {
+		weight, _ := intOf(group["weight"])
+		groupKey := firstString(group, "id", "groupId", "groupKey", "key")
+		if groupKey == "" {
+			groupKey = fmt.Sprintf("group_%d", index+1)
+		}
+		trace[index] = conditionGroupTrace{GroupKey: groupKey, Weight: weight}
+	}
+	for index, group := range groups {
+		if index > 0 && trace[index-1].Matched {
+			continue
+		}
+		item := trace[index]
+		item.Executed = true
+		trace[index] = item
 		matched, err := evaluateConditionGroup(group, record)
 		if err != nil {
-			return "", true, fmt.Errorf("节点 %s 条件判断失败：%w", nodeKey, err)
+			return "", true, trace, "", fmt.Errorf("节点 %s 条件判断失败：%w", nodeKey, err)
 		}
+		item.Matched = matched
 		if matched {
 			target := firstString(group, "targetNodeId")
 			if target == "" {
-				return "", true, fmt.Errorf("%w：条件节点 %s 命中分组缺少 targetNodeId", ErrNodeConditionInvalid, nodeKey)
+				return "", true, trace, "", fmt.Errorf(
+					"%w：条件节点 %s 命中分组缺少 targetNodeId",
+					ErrNodeConditionInvalid, nodeKey,
+				)
 			}
-			return target, true, nil
+			item.Target = target
+			trace[index] = item
+			return target, true, trace, "", nil
 		}
+		trace[index] = item
 	}
-	return "", true, nil
+	return "", true, trace, "所有条件组均未命中", nil
+}
+
+func conditionGroupsDefaultTarget(
+	prop map[string]any,
+	settings NodeSettings,
+	sorted []FlowNodeDTO,
+	index int,
+) string {
+	if fallback := firstString(prop, "defaultTransitionNodeId"); fallback != "" {
+		return fallback
+	}
+	if fallback := strings.TrimSpace(settings.ElseNodeKey); fallback != "" {
+		return fallback
+	}
+	return nextSortedKey(sorted, index)
 }
 
 func withFlowSystemFields(record map[string]any, inst *model.FlowInstance) map[string]any {

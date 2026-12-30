@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -242,7 +241,7 @@ func MessageSend(db *gorm.DB) gin.HandlerFunc {
 			BizType      string  `json:"biz_type"`
 			BizID        int64   `json:"biz_id"`
 		}
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
@@ -317,7 +316,7 @@ func EntityExport(db *gorm.DB) gin.HandlerFunc {
 		}
 		var filters map[string]any
 		if raw := c.Query("filters"); raw != "" {
-			if err := json.Unmarshal([]byte(raw), &filters); err != nil {
+			if err := decodeJSONStringUseNumber(raw, &filters); err != nil {
 				response.Error(c, 400, "filters 不是合法 JSON")
 				return
 			}

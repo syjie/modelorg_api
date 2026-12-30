@@ -126,6 +126,12 @@ var (
 	ErrDefinitionStatusConflict = errors.New("流程当前状态不允许该操作")
 	// ErrDefinitionDesignImmutable 已发布流程禁止修改设计元数据。
 	ErrDefinitionDesignImmutable = errors.New("已发布流程不可修改设计，请先下架")
+	// ErrDefinitionDesignInvalid 流程设计检查未通过。
+	ErrDefinitionDesignInvalid = errors.New("流程设计检查未通过")
+	// ErrInstanceRequestConflict 同一发起请求标识对应了不同内容。
+	ErrInstanceRequestConflict = errors.New("同一请求标识对应了不同的流程提交内容")
+	// ErrActionRequestConflict 同一办理请求标识对应了不同内容。
+	ErrActionRequestConflict = errors.New("同一请求标识对应了不同的流程办理内容")
 	// ErrDefinitionKindInvalid 流程类型不合法。
 	ErrDefinitionKindInvalid = errors.New("流程类型不合法：1 普通单 | 2 审批单")
 	// ErrDefinitionGroupInvalid 流程分组不合法。
@@ -144,7 +150,7 @@ var (
 	// ErrNodeNameTooLong 节点名称超过长度限制。
 	ErrNodeNameTooLong = errors.New("节点名称不能超过 128 个字符")
 	// ErrNodeTypeInvalid 节点类型不合法。
-	ErrNodeTypeInvalid = errors.New("节点类型不合法：1 | 3 | 4 | 6 | 99")
+	ErrNodeTypeInvalid = errors.New("节点类型不合法：1 | 3 | 4 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 99")
 	// ErrNodeTypeUnsupported 节点类型超出当前运行引擎支持范围。
 	ErrNodeTypeUnsupported = errors.New("当前不支持并行/网关节点类型")
 	// ErrNodeApproverTypeInvalid 审批人类型不合法。
@@ -171,6 +177,10 @@ var (
 	ErrFlowNoNextNode = errors.New("流程无后续节点")
 	// ErrFlowLoop 流程节点存在循环。
 	ErrFlowLoop = errors.New("流程节点存在循环")
+	// ErrParallelStructureInvalid 并行分叉与汇合未形成成对、闭合且独立的分支区。
+	ErrParallelStructureInvalid = errors.New("并行分叉与汇合结构不合法")
+	// ErrParallelJoinModeUnsupported 当前版本仅支持全部完成后汇合。
+	ErrParallelJoinModeUnsupported = errors.New("当前仅支持全部完成后汇合")
 	// ErrNoApproverResolved 未解析到可用审批人。
 	ErrNoApproverResolved = errors.New("未解析到可用审批人")
 	// ErrDeptLeaderNotFound 部门未配置负责人或负责人不可用。
@@ -208,6 +218,8 @@ var (
 	ErrStateConflict = errors.New("流程当前状态不允许该操作")
 	// ErrInstancePaused 流程已暂停。
 	ErrInstancePaused = errors.New("流程已暂停，禁止该操作")
+	// ErrNodeExecutionRequiresRetry 节点执行失败或结果不确定，必须经重试/对账处理。
+	ErrNodeExecutionRequiresRetry = errors.New("当前节点执行失败或结果不确定，请先在节点执行区处理")
 	// ErrTaskNotCurrent 任务不是当前待处理任务。
 	ErrTaskNotCurrent = errors.New("任务不是当前待处理任务")
 	// ErrTransferTargetInvalid 转办目标用户不存在或已停用。

@@ -2,6 +2,7 @@ package support
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -211,6 +212,34 @@ func TestBuildImportPlan(t *testing.T) {
 	}
 }
 
+func TestComputedFieldsAreIgnoredByImport(t *testing.T) {
+	fields := append([]model.EntityField{}, testFields()...)
+	fields = append(fields, model.EntityField{
+		ID: 99, EntityID: 1, Field: "calculated", Label: "计算金额",
+		Type: "number", Status: model.FieldStatusEnabled,
+		ValidateJSON: map[string]any{"required": true},
+		FormulaJSON: map[string]any{
+			"expression": "amount * 2", "result_type": "number",
+		},
+	})
+	plan, err := buildImportPlan([]string{"计算金额", "amount", "name"}, fields)
+	if err != nil {
+		t.Fatalf("buildImportPlan error = %v", err)
+	}
+	if len(plan.Columns) != 2 || plan.Columns[0].Field == nil ||
+		plan.Columns[0].Field.Field != "amount" ||
+		plan.Columns[1].Field.Field != "name" {
+		t.Fatalf("plan columns = %+v, want only writable amount and name", plan.Columns)
+	}
+	data, hasValue, err := parseImportRow(plan, []string{"999", "10.5", "张三"}, 1, 2)
+	if err != nil || !hasValue {
+		t.Fatalf("parseImportRow error = %v, hasValue = %v", err, hasValue)
+	}
+	if _, exists := data["calculated"]; exists {
+		t.Fatalf("computed field entered create patch: %+v", data)
+	}
+}
+
 func TestConvertImportCell(t *testing.T) {
 	fields := testFields()
 	byField := make(map[string]model.EntityField, len(fields))
@@ -247,7 +276,8 @@ func TestConvertImportCell(t *testing.T) {
 		}
 	}
 
-	assertValue("amount", "12.5", float64(12.5))
+	assertValue("amount", "12.5", "12.5")
+	assertValue("amount", "99999999999999.99", "99999999999999.99")
 	assertValue("active", "是", true)
 	assertValue("active", "0", false)
 	assertValue("tags", "a，b,c", []string{"a", "b", "c"})
@@ -301,6 +331,18 @@ func TestConvertImportCell(t *testing.T) {
 	}
 }
 
+func TestFormatNumberCellKeepsExactDecimalText(t *testing.T) {
+	for input, expected := range map[any]string{
+		"9007199254740993":              "9007199254740993",
+		"99999999999999.99":             "99999999999999.99",
+		json.Number("9007199254740993"): "9007199254740993",
+	} {
+		if actual := formatNumberCell(input); actual != expected {
+			t.Fatalf("formatNumberCell(%#v) = %q, want %q", input, actual, expected)
+		}
+	}
+}
+
 func TestParseImportRow(t *testing.T) {
 	fields := testFields()
 	plan, err := buildImportPlan([]string{"标题", "名称*", "amount"}, fields)
@@ -311,7 +353,7 @@ func TestParseImportRow(t *testing.T) {
 	if err != nil || !hasValue {
 		t.Fatalf("parseImportRow error = %v, hasValue = %v", err, hasValue)
 	}
-	if data["title"] != "测试标题" || data["name"] != "张三" || data["amount"] != float64(10.5) {
+	if data["title"] != "测试标题" || data["name"] != "张三" || data["amount"] != "10.5" {
 		t.Fatalf("data = %#v", data)
 	}
 

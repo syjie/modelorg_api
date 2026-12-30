@@ -77,6 +77,16 @@ GET    /api/v1/admin/entities/:id                实体配置详情（字段/关
 PUT    /api/v1/admin/entities/:id                更新元数据
 POST   /api/v1/admin/entities/:id/publish        dry_run=true 预览 DDL / false 执行发布
 POST   /api/v1/admin/entities/:id/offline        下架（表与列保留）
+GET    /api/v1/admin/entities/import-template    下载实体定义导入模板（xlsx）
+POST   /api/v1/admin/entities/import/preview     解析 xls/xlsx/csv 并返回实体字段预览
+POST   /api/v1/admin/entities/import             确认导入（可提交预览修改），原子创建实体及全部字段
+POST   /api/v1/admin/entities/:id/templates      从源实体保存实体模板
+POST   /api/v1/admin/entities/:id/copy/preview   预览结构复制的编码冲突和关系重绑定
+POST   /api/v1/admin/entities/:id/copy           复制结构并生成草稿实体
+GET    /api/v1/admin/entity-templates            实体模板列表
+GET/DELETE /api/v1/admin/entity-templates/:templateId 模板详情 / 删除模板
+POST   /api/v1/admin/entity-templates/:templateId/instantiate/preview 预览模板实例化
+POST   /api/v1/admin/entity-templates/:templateId/instantiate 按模板生成草稿实体
 POST   /api/v1/admin/entities/:id/fields         新增字段（已发布实体即时加列）
 PUT    /api/v1/admin/entities/fields/:fieldId    编辑字段（已发布禁改类型/多值/字段名）
 POST   /api/v1/admin/entities/fields/:fieldId/disable  停用字段（列保留）
@@ -115,7 +125,9 @@ PUT    /api/v1/entity/:id/layouts/:layoutType  兼容别名（仅超管）
 发布引擎单事务 DDL + 元数据、`pg_advisory_xact_lock` 防并发，独立 DDL 账号用 `DDL_DB_*` 配置（未配回退业务连接，仅限开发）；
 行内编辑单格 patch + `update_time` 乐观锁。
 
-布局 `schema_json.fields` 保存字段顺序、显隐与宽度（`full|half|third`），保存时校验实体字段白名单并记录字段级审计。
+布局 `schema_json.fields` 保存字段顺序、显隐与宽度（`full|half|third`）；`schema_json.components` 与 `schema_json.events` 保存页面组件和 UI 事件。保存时校验实体字段白名单并记录字段级审计。
+
+实体模板只保存选中的字段、选项、关系、布局、规则和共享视图等设计元数据，不保存业务记录、运行或实例 ID、发布状态及原角色授权。模板实例化和结构复制都先预览 API 编码冲突、未映射关系、主从归属、聚合来源和布局/规则依赖；跨实体关系必须通过 `relation_targets` 重新绑定，成功后生成不向应用开放的草稿实体。
 
 ## 流程模组 API（阶段 2）
 

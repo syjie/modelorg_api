@@ -119,8 +119,53 @@ type SaveFlowDesignPayload = {
 type FormJSON = {
   rule: Array<Record<string, unknown>>
   options: Record<string, unknown>
+  designer?: {
+    schemaVersion?: number
+    layout?: FormContainerLayout // 仅在启用容器布局时存在
+    [key: string]: unknown
+  }
 }
 ```
+
+旧扁平表单可不携带 `designer.layout`，始终按 `rule` 原顺序渲染。新容器布局只保存节点关系，不复制字段定义，也不生成实体列：
+
+```ts
+type FormContainerLayout = {
+  version: 1
+  nodes: LayoutNode[]
+  desktop?: {
+    gap?: number                 // 0–48，缺省 12
+    labelPosition?: 'left' | 'right' | 'top'
+    labelWidth?: number          // 60–240
+  }
+  mobile?: {
+    columns?: number             // 1–4，缺省 1
+    gap?: number                 // 0–48；缺省沿用桌面
+    labelPosition?: 'left' | 'right' | 'top'
+    labelWidth?: number          // 60–240；缺省沿用桌面
+  }
+}
+
+type LayoutNode =
+  | { id: string; type: 'field'; field: string; span?: number; mobileSpan?: number }
+  | { id: string; type: 'grid'; span?: number; mobileSpan?: number; children: LayoutNode[] }
+  | { id: string; type: 'group'; title: string; span?: number; mobileSpan?: number; children: LayoutNode[] }
+  | { id: string; type: 'collapse'; title: string; defaultOpen: boolean; span?: number; mobileSpan?: number; children: LayoutNode[] }
+  | { id: string; type: 'tabs'; span?: number; mobileSpan?: number; sections: LayoutSection[] }
+  | { id: string; type: 'steps'; span?: number; mobileSpan?: number; sections: LayoutSection[] }
+  | { id: string; type: 'table'; span?: number; mobileSpan?: number; columns: LayoutTableColumn[] }
+
+type LayoutSection = { id: string; title: string; children: LayoutNode[] }
+type LayoutTableColumn = { id: string; title: string; width: number; children: LayoutNode[] }
+```
+
+- 节点、分区和表格列 `id` 在整份布局中唯一；桌面 `span` 为 1–24 的整数，缺省 24；手机 `mobileSpan` 为 1–`mobile.columns` 的整数，缺省占满手机列数；表格列宽为 80–800；最多 32 层、2000 个节点。
+- 桌面按 24 栅格读取 `span`；手机缺省为单列，未显式配置 `mobile.columns` 时不得覆写列宽。显式配置 1–4 列后，`mobileSpan` 可在该列数内覆写节点宽度，但两端字段值、隐藏与字段权限仍共用同一份运行态数据。
+- 折叠面板、标签页、分步骤内的字段即使被隐藏也必须保持表单注册；校验失败时自动展开包含错误的折叠面板、切换到错误所在标签页或步骤并滚动定位。分步骤返回上一步不得清空输入，最终提交仍校验全部步骤。
+- `field` 节点只引用 `form_json.rule`（含 `children` 递归字段）中已存在的稳定字段编码，同一字段整份布局只能绑定一次。布局节点不是字段定义，不能借布局新增实体列。
+- `tabs/steps` 至少一个分区，`table` 至少一列；容器可空。旧版不含 `version/nodes` 的未知 `designer.layout` 扩展保持原样，不按容器布局解释。
+- 前后端使用同一结构解析；非法结构、未知类型、重复标识、重复字段绑定、缺失字段均返回 `400`，不得静默丢节点。无布局或布局版本不兼容时，前端按旧扁平表单显示，不执行布局节点。
+- 运行态递归收集布局字段并渲染栅格、分组、折叠面板、标签页、分步骤和表格；隐藏、停用或无权限字段仍按字段层规则过滤。节点权限、公式、规则和数据收集继续以 `rule` 字段编码为准。
 
 每个字段节点至少包含：
 
@@ -162,6 +207,27 @@ type FormJSON = {
 | `lookup`、`formLink` | `lookup`（必须配置关联目标实体）；设计态保留表单关联类型 |
 | `subform`、`masterDetail` | `masterDetail`；`children` 仅作展示布局，不重复写入父实体，必须配置关联目标实体 |
 | `divider`、`desc` | 不做实体列同步，按元数据保留 |
+
+`subform/masterDetail` 节点可通过 `props.subtable_config` 配置子表运行行为；保存流程时同步到主从关系的 `subtable_json`，由实体详情反向合成表单时原样回写：
+
+```ts
+type SubtableConfig = {
+  min_rows?: number             // 0–2000，缺省 0
+  max_rows?: number             // 0 表示不限制；非 0 时不得小于 min_rows，最大 2000
+  allow_add?: boolean           // 缺省 true
+  allow_delete?: boolean        // 缺省 true
+  allow_copy?: boolean          // 缺省 true
+  allow_sort?: boolean          // 缺省 true
+  columns?: Array<{
+    field: string               // 关联子实体启用字段；columns 非空时未列出的列隐藏
+    permission: 'edit' | 'read' | 'hidden'
+  }>
+  summary_position?: 'none' | 'top' | 'bottom' // 缺省 bottom
+}
+```
+
+- `columns` 顺序同时是运行端子表展示顺序；配置必须引用目标子实体已启用字段，不能引用主从字段继续嵌套。行数、操作与列权限由服务端写入时再次校验，客户端隐藏按钮不能替代服务端授权。
+- 运行端列表按真实 `sort_no` 排序并返回 `subtable` 配置；新增、更新、删除、复制和排序提交协议见主从明细接口契约。汇总区域按 `summary_position` 定位，`summaries` 返回当前账号可见的主表已保存聚合值。保存时使用全部有效明细重算，不在客户端按当前页推算。
 
 设计器完整控件清单（普通控件）：`input`、`textarea`、`radio`、`checkbox`、`imageRadio`、`imageCheckbox`、`select`、`cascader`、`number`、`email`、`phone`、`telephone`、`location`、`region`、`date`、`time`、`datetime`、`datetimerange`、`rate`、`scan`、`desc`、`upload`、`stat`、`calculate`、`divider`、`serial`、`signature`、`subform`；关联控件：`dataSource`、`electronicSignature`、`formLink`、`department`、`member`。
 
@@ -412,3 +478,13 @@ type ConditionNodeProperty = {
 - `404`：流程定义/实例/任务/实体/字段不存在。
 - `409`：已发布不可改设计、状态冲突、实体列不可变、审批人无法解析等。
 - 保存/发布流程时的结构化校验错误统一在 `data` 返回 `error_type` 与 `error_nodes`。
+
+## 九、流程片段模板
+
+管理端资源 `/api/v1/admin/flows/templates` 沿用流程管理入口授权。个人模板仅创建者可见。授权角色中的其他管理者可查看和复制启用版本，不能修改原模板。停用后只对创建者可见。
+
+- `GET /` 返回可见目录；`GET /:id?revision=N` 返回目录、实际版本号降序列表 `revisions` 及 `version.definition_json`，省略版本号读取最新版。历史版本按当前授权检查。
+- `POST /` 创建，传入 `name`、`kind`、`role_ids_json`、`definition_json`。类型为 `fields/layout/nodes/branch`，角色数组为空表示个人。片段只包含 `items`，字段组或布局项保存字段定义、规则、公式及可选布局节点，流程片段保存画布节点。不携带业务样例、实例值或记录。
+- `PUT /:id` 提交完整设计及当前 `revision` 和 `disabled`。锁定后比对版本，过期返回业务码 409。修订或停用追加新版本，历史版本不可变。
+- `POST /:id/copy` 传入 `name` 和 `revision`，生成独立个人模板。插入时生成新标识并重映射片段内部引用，未绑定的外部字段、人员、部门、角色阻止插入。插入结果按普通设计检查、保存和发布，不跟随后续模板修订。
+- 插入是设计器的本地编辑操作。设计器读取指定版本后，在尚未提交的画布内重建标识、收集外部绑定、连接原后继。字段组中的字段定义属于内部声明，公式及条件引用的组外字段才需要重新选择。保存和发布仍通过流程设计接口校验实际设计。模板复制接口仅创建目录副本，不写流程。节点支持数字 `nodeType`，省略 `nodeTo` 的节点作为出口。画布以各节点出线及条件目标为完整边集合，`nodeFrom` 仅表示首个前驱。

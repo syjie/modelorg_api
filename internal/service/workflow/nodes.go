@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/decimal"
+	"modelorg-api/internal/pkg/jsoncodec"
 
 	"gorm.io/gorm"
 )
@@ -22,6 +24,13 @@ var validNodeTypes = map[string]bool{
 	model.FlowNodeTypeApproval:  true,
 	model.FlowNodeTypeCC:        true,
 	model.FlowNodeTypeCondition: true,
+	model.FlowNodeTypeHandle:    true,
+	model.FlowNodeTypeUpdate:    true,
+	model.FlowNodeTypeFork:      true,
+	model.FlowNodeTypeJoin:      true,
+	model.FlowNodeTypeDelay:     true,
+	model.FlowNodeTypeSubflow:   true,
+	model.FlowNodeTypeExternal:  true,
 	model.FlowNodeTypeEnd:       true,
 }
 
@@ -142,7 +151,7 @@ func ValidateForPublish(nodes []FlowNodeDTO) error {
 		switch n.Type {
 		case model.FlowNodeTypeStart:
 			startCount++
-		case model.FlowNodeTypeApproval:
+		case model.FlowNodeTypeApproval, model.FlowNodeTypeHandle:
 			approvalCount++
 		case model.FlowNodeTypeEnd:
 			endCount++
@@ -168,6 +177,10 @@ func ValidateForPublish(nodes []FlowNodeDTO) error {
 			if err := validateApproverConfig(n); err != nil {
 				return fmt.Errorf("节点 %s：%w", key, err)
 			}
+		case model.FlowNodeTypeHandle:
+			if err := validateApproverConfig(n); err != nil {
+				return fmt.Errorf("节点 %s：%w", key, err)
+			}
 		case model.FlowNodeTypeCC:
 			if n.ApproverType != "" {
 				if err := validateApproverConfig(n); err != nil {
@@ -179,6 +192,11 @@ func ValidateForPublish(nodes []FlowNodeDTO) error {
 				return fmt.Errorf("%w：节点 %s 缺少 condition_json", ErrNodeConditionInvalid, key)
 			}
 			if err := ValidateCondition(n.ConditionJSON); err != nil {
+				return fmt.Errorf("节点 %s：%w", key, err)
+			}
+		case model.FlowNodeTypeUpdate, model.FlowNodeTypeFork, model.FlowNodeTypeJoin,
+			model.FlowNodeTypeDelay, model.FlowNodeTypeSubflow, model.FlowNodeTypeExternal:
+			if err := validateAdvancedNodeConfig(n); err != nil {
 				return fmt.Errorf("节点 %s：%w", key, err)
 			}
 		}
@@ -216,6 +234,9 @@ func validateFlowNodeTargets(nodes []FlowNodeDTO, keys map[string]FlowNodeDTO) e
 				}
 				add(firstString(prop, "defaultTransitionNodeId"))
 			}
+		} else if n.Type == model.FlowNodeTypeFork ||
+			n.NodeTypeNum == FlowNodeTypeNumFork {
+			// 分叉节点允许并保存多个后继分支。
 		} else if len(targets) > 1 {
 			return fmt.Errorf("%w：节点 %s 仅支持配置一个后继节点", ErrFlowJSONInvalid, key)
 		}
@@ -303,20 +324,78 @@ func SortedNodes(nodes []FlowNodeDTO) []FlowNodeDTO {
 type PlanResult struct {
 	CCs      []FlowNodeDTO
 	Approval *FlowNodeDTO
+	Fork     *FlowNodeDTO
+	Join     *FlowNodeDTO
+	Wait     *FlowNodeDTO
 	End      *FlowNodeDTO
 }
 
+type transitionTrace struct {
+	From          string
+	To            string
+	NodeType      string
+	Groups        []conditionGroupTrace
+	DefaultUsed   bool
+	DefaultReason string
+}
+
+type traversalPlan struct {
+	Result      PlanResult
+	Transitions []transitionTrace
+	Updates     []FlowNodeDTO
+}
+
+type transitionResolution struct {
+	NextNodeKey string
+	Trace       transitionTrace
+}
+
+type flowUpdatePreviewApplier func(FlowNodeDTO, map[string]any) (bool, error)
+
 // PlanFromStart 从开始节点出发，沿抄送/条件节点推进到首个审批或结束节点。
 func PlanFromStart(nodes []FlowNodeDTO, record map[string]any) (PlanResult, error) {
+	plan, err := planFromStartWithTransitions(nodes, record)
+	return plan.Result, err
+}
+
+func planFromStartWithTransitions(nodes []FlowNodeDTO, record map[string]any) (traversalPlan, error) {
+	return planFromStartWithTransitionsUsing(nodes, record, nil)
+}
+
+func planFromStartWithTransitionsUsing(
+	nodes []FlowNodeDTO,
+	record map[string]any,
+	applyUpdate flowUpdatePreviewApplier,
+) (traversalPlan, error) {
 	start, err := FindStartNode(nodes)
 	if err != nil {
-		return PlanResult{}, err
+		return traversalPlan{}, err
 	}
-	return PlanAfterNode(nodes, start.NodeKey, record)
+	return planAfterNodeWithTransitionsUsing(
+		nodes, start.NodeKey, record, applyUpdate,
+	)
 }
 
 // PlanAfterNode 从指定节点之后推进（处理 cc / condition，停在 approval 或 end）。
 func PlanAfterNode(nodes []FlowNodeDTO, fromNodeKey string, record map[string]any) (PlanResult, error) {
+	plan, err := planAfterNodeWithTransitions(nodes, fromNodeKey, record)
+	return plan.Result, err
+}
+
+func planAfterNodeWithTransitions(
+	nodes []FlowNodeDTO,
+	fromNodeKey string,
+	record map[string]any,
+) (traversalPlan, error) {
+	return planAfterNodeWithTransitionsUsing(nodes, fromNodeKey, record, nil)
+}
+
+func planAfterNodeWithTransitionsUsing(
+	nodes []FlowNodeDTO,
+	fromNodeKey string,
+	record map[string]any,
+	applyUpdate flowUpdatePreviewApplier,
+) (traversalPlan, error) {
 	sorted := SortedNodes(nodes)
 	indexByKey := make(map[string]int, len(sorted))
 	for i, n := range sorted {
@@ -324,110 +403,219 @@ func PlanAfterNode(nodes []FlowNodeDTO, fromNodeKey string, record map[string]an
 	}
 	fromIdx, ok := indexByKey[fromNodeKey]
 	if !ok {
-		return PlanResult{}, fmt.Errorf("%w：%s", ErrNodeReferenceInvalid, fromNodeKey)
+		return traversalPlan{}, fmt.Errorf("%w：%s", ErrNodeReferenceInvalid, fromNodeKey)
 	}
 	from := sorted[fromIdx]
-	nextKey, err := resolveNextNodeKey(from, sorted, fromIdx, record)
+	resolution, err := resolveNextNodeKeyWithTrace(from, sorted, fromIdx, record)
 	if err != nil {
-		return PlanResult{}, err
+		return traversalPlan{}, err
 	}
+	nextKey := resolution.NextNodeKey
+	plan := traversalPlan{Transitions: []transitionTrace{resolution.Trace}}
 
 	visited := map[string]bool{fromNodeKey: true}
-	var plan PlanResult
 	for nextKey != "" {
 		if visited[nextKey] {
-			return PlanResult{}, fmt.Errorf("%w：%s", ErrFlowLoop, nextKey)
+			return traversalPlan{}, fmt.Errorf("%w：%s", ErrFlowLoop, nextKey)
 		}
 		visited[nextKey] = true
 		idx, exists := indexByKey[nextKey]
 		if !exists {
-			return PlanResult{}, fmt.Errorf("%w：%s", ErrNodeReferenceInvalid, nextKey)
+			return traversalPlan{}, fmt.Errorf("%w：%s", ErrNodeReferenceInvalid, nextKey)
 		}
 		n := sorted[idx]
 		switch n.Type {
 		case model.FlowNodeTypeCC:
-			plan.CCs = append(plan.CCs, n)
-			var err error
-			nextKey, err = resolveNextNodeKey(n, sorted, idx, record)
+			plan.Result.CCs = append(plan.Result.CCs, n)
+			resolution, err := resolveNextNodeKeyWithTrace(n, sorted, idx, record)
 			if err != nil {
-				return PlanResult{}, err
+				return traversalPlan{}, err
 			}
+			plan.Transitions = append(plan.Transitions, resolution.Trace)
+			nextKey = resolution.NextNodeKey
 		case model.FlowNodeTypeCondition:
-			var err error
-			nextKey, err = resolveConditionNextKey(n, sorted, idx, record)
+			resolution, err := resolveConditionNextKeyWithTrace(n, sorted, idx, record)
 			if err != nil {
-				return PlanResult{}, err
+				return traversalPlan{}, err
 			}
-		case model.FlowNodeTypeApproval:
+			plan.Transitions = append(plan.Transitions, resolution.Trace)
+			nextKey = resolution.NextNodeKey
+		case model.FlowNodeTypeApproval, model.FlowNodeTypeHandle:
 			node := n
-			plan.Approval = &node
+			plan.Result.Approval = &node
 			return plan, nil
+		case model.FlowNodeTypeFork:
+			node := n
+			plan.Result.Fork = &node
+			return plan, nil
+		case model.FlowNodeTypeJoin:
+			node := n
+			plan.Result.Join = &node
+			return plan, nil
+		case model.FlowNodeTypeDelay, model.FlowNodeTypeSubflow:
+			node := n
+			plan.Result.Wait = &node
+			return plan, nil
+		case model.FlowNodeTypeUpdate:
+			plan.Updates = append(plan.Updates, n)
+			shouldContinue := true
+			if applyUpdate == nil {
+				if err := applyFlowUpdatePreview(n, record); err != nil {
+					return traversalPlan{}, err
+				}
+			} else {
+				var err error
+				shouldContinue, err = applyUpdate(n, record)
+				if err != nil {
+					return traversalPlan{}, err
+				}
+			}
+			if !shouldContinue {
+				return plan, nil
+			}
+			resolution, err := resolveNextNodeKeyWithTrace(n, sorted, idx, record)
+			if err != nil {
+				return traversalPlan{}, err
+			}
+			plan.Transitions = append(plan.Transitions, resolution.Trace)
+			nextKey = resolution.NextNodeKey
+		case model.FlowNodeTypeExternal:
+			if applyUpdate == nil {
+				node := n
+				plan.Result.Wait = &node
+				return plan, nil
+			}
+			plan.Updates = append(plan.Updates, n)
+			shouldContinue, err := applyUpdate(n, record)
+			if err != nil {
+				return traversalPlan{}, err
+			}
+			if !shouldContinue {
+				return plan, nil
+			}
+			resolution, err := resolveNextNodeKeyWithTrace(n, sorted, idx, record)
+			if err != nil {
+				return traversalPlan{}, err
+			}
+			plan.Transitions = append(plan.Transitions, resolution.Trace)
+			nextKey = resolution.NextNodeKey
 		case model.FlowNodeTypeEnd:
 			node := n
-			plan.End = &node
+			plan.Result.End = &node
 			return plan, nil
 		case model.FlowNodeTypeStart:
-			return PlanResult{}, fmt.Errorf("%w：流程指向开始节点 %s", ErrFlowLoop, n.NodeKey)
+			return traversalPlan{}, fmt.Errorf("%w：流程指向开始节点 %s", ErrFlowLoop, n.NodeKey)
 		default:
-			return PlanResult{}, fmt.Errorf("%w：%s", ErrNodeTypeInvalid, n.Type)
+			return traversalPlan{}, fmt.Errorf("%w：%s", ErrNodeTypeInvalid, n.Type)
 		}
 	}
-	return PlanResult{}, ErrFlowNoNextNode
+	return traversalPlan{}, ErrFlowNoNextNode
 }
 
 func resolveNextNodeKey(from FlowNodeDTO, sorted []FlowNodeDTO, idx int, record map[string]any) (string, error) {
+	resolution, err := resolveNextNodeKeyWithTrace(from, sorted, idx, record)
+	return resolution.NextNodeKey, err
+}
+
+func resolveNextNodeKeyWithTrace(
+	from FlowNodeDTO,
+	sorted []FlowNodeDTO,
+	idx int,
+	record map[string]any,
+) (transitionResolution, error) {
 	settings := settingsOf(from)
 	switch from.Type {
 	case model.FlowNodeTypeCondition:
-		return resolveConditionNextKey(from, sorted, idx, record)
+		return resolveConditionNextKeyWithTrace(from, sorted, idx, record)
 	default:
 		if next := strings.TrimSpace(settings.NextNodeKey); next != "" {
-			return next, nil
+			return transitionResolution{
+				NextNodeKey: next,
+				Trace: transitionTrace{
+					From: from.NodeKey, To: next, NodeType: from.Type,
+				},
+			}, nil
 		}
 		if targets := nodeEdgeTargets(from); len(targets) > 0 {
-			return targets[0], nil
+			next := targets[0]
+			return transitionResolution{
+				NextNodeKey: next,
+				Trace: transitionTrace{
+					From: from.NodeKey, To: next, NodeType: from.Type,
+				},
+			}, nil
 		}
-		return nextSortedKey(sorted, idx), nil
+		next := nextSortedKey(sorted, idx)
+		return transitionResolution{
+			NextNodeKey: next,
+			Trace: transitionTrace{
+				From: from.NodeKey, To: next, NodeType: from.Type,
+			},
+		}, nil
 	}
 }
 
 func resolveConditionNextKey(n FlowNodeDTO, sorted []FlowNodeDTO, idx int, record map[string]any) (string, error) {
+	resolution, err := resolveConditionNextKeyWithTrace(n, sorted, idx, record)
+	return resolution.NextNodeKey, err
+}
+
+func resolveConditionNextKeyWithTrace(
+	n FlowNodeDTO,
+	sorted []FlowNodeDTO,
+	idx int,
+	record map[string]any,
+) (transitionResolution, error) {
 	settings := settingsOf(n)
 	prop := nodePropertyMap(n)
-	if target, handled, err := evaluateConditionGroups(prop, record, n.NodeKey); err != nil {
-		return "", err
+	trace := transitionTrace{From: n.NodeKey, NodeType: n.Type}
+	if target, handled, groups, missReason, err := evaluateConditionGroupsDetailed(prop, record, n.NodeKey); err != nil {
+		return transitionResolution{}, err
 	} else if handled {
+		trace.Groups = groups
 		if target != "" {
-			return target, nil
+			trace.To = target
+			return transitionResolution{NextNodeKey: target, Trace: trace}, nil
 		}
-		if fallback := firstString(prop, "defaultTransitionNodeId"); fallback != "" {
-			return fallback, nil
-		}
-		if fallback := strings.TrimSpace(settings.ElseNodeKey); fallback != "" {
-			return fallback, nil
-		}
-		return nextSortedKey(sorted, idx), nil
+		next := conditionGroupsDefaultTarget(prop, settings, sorted, idx)
+		trace.To = next
+		trace.DefaultUsed = true
+		trace.DefaultReason = missReason
+		return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 	}
 	if n.ConditionJSON != nil {
 		ok, err := EvaluateCondition(n.ConditionJSON, record)
 		if err != nil {
-			return "", fmt.Errorf("节点 %s 条件判断失败：%w", n.NodeKey, err)
+			return transitionResolution{}, fmt.Errorf("节点 %s 条件判断失败：%w", n.NodeKey, err)
 		}
 		if ok {
 			if next := strings.TrimSpace(settings.NextNodeKey); next != "" {
-				return next, nil
+				trace.To = next
+				return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 			}
-			return nextSortedKey(sorted, idx), nil
+			next := nextSortedKey(sorted, idx)
+			trace.To = next
+			return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 		}
+		trace.DefaultUsed = true
+		trace.DefaultReason = "旧条件判断未命中"
 		if next := strings.TrimSpace(settings.ElseNodeKey); next != "" {
-			return next, nil
+			trace.To = next
+			return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 		}
-		return nextSortedKey(sorted, idx), nil
+		next := nextSortedKey(sorted, idx)
+		trace.To = next
+		return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 	}
+	trace.DefaultUsed = true
+	trace.DefaultReason = "条件节点未配置条件，使用默认出口"
 	if fallback := firstString(prop, "defaultTransitionNodeId"); fallback != "" {
-		return fallback, nil
+		trace.To = fallback
+		return transitionResolution{NextNodeKey: fallback, Trace: trace}, nil
 	}
-	return nextSortedKey(sorted, idx), nil
+	next := nextSortedKey(sorted, idx)
+	trace.To = next
+	return transitionResolution{NextNodeKey: next, Trace: trace}, nil
 }
 
 func nextSortedKey(sorted []FlowNodeDTO, idx int) string {
@@ -516,15 +704,8 @@ func valuesEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	if af, aok := numericValue(a); aok {
-		if bf, bok := numericOrStringValue(b); bok {
-			return af == bf
-		}
-	}
-	if bf, bok := numericValue(b); bok {
-		if af, aok := numericOrStringValue(a); aok {
-			return af == bf
-		}
+	if comparison, ok := compareWorkflowNumbers(a, b); ok {
+		return comparison == 0
 	}
 	if _, isBool := a.(bool); isBool {
 		ab, _ := boolValue(a)
@@ -563,15 +744,8 @@ func compareValues(a, b any) (int, bool) {
 	if a == nil || b == nil {
 		return 0, false
 	}
-	if af, aok := numericValue(a); aok {
-		if bf, bok := numericOrStringValue(b); bok {
-			return compareFloat(af, bf), true
-		}
-	}
-	if bf, bok := numericValue(b); bok {
-		if af, aok := numericOrStringValue(a); aok {
-			return compareFloat(af, bf), true
-		}
+	if comparison, ok := compareWorkflowNumbers(a, b); ok {
+		return comparison, true
 	}
 	if at, aok := timeValue(a); aok {
 		if bt, bok := timeValue(b); bok {
@@ -593,15 +767,33 @@ func compareValues(a, b any) (int, bool) {
 	return 0, false
 }
 
-func compareFloat(a, b float64) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	default:
-		return 0
+func compareWorkflowNumbers(left, right any) (int, bool) {
+	if isNativeNumber(left) || isNativeNumber(right) {
+		return decimal.Compare(left, right)
 	}
+	if !canonicalDecimalText(left) || !canonicalDecimalText(right) {
+		return 0, false
+	}
+	return decimal.Compare(left, right)
+}
+
+func isNativeNumber(value any) bool {
+	switch value.(type) {
+	case json.Number, float64, float32, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+func canonicalDecimalText(value any) bool {
+	text, ok := value.(string)
+	if !ok {
+		return false
+	}
+	normalized, ok := decimal.Normalize(text)
+	return ok && normalized == strings.TrimSpace(text)
 }
 
 func valueIn(actual, expected any) (bool, error) {
@@ -675,35 +867,6 @@ func stringSliceValue(v any) ([]string, bool) {
 	default:
 		return nil, false
 	}
-}
-
-func numericValue(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		return x, true
-	case float32:
-		return float64(x), true
-	case int:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case json.Number:
-		f, err := x.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func numericOrStringValue(v any) (float64, bool) {
-	if f, ok := numericValue(v); ok {
-		return f, true
-	}
-	if s, ok := v.(string); ok {
-		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		return f, err == nil
-	}
-	return 0, false
 }
 
 func boolValue(v any) (bool, bool) {
@@ -959,6 +1122,9 @@ func resolveDeptLeaderApprovers(
 	for _, deptID := range deptIDs {
 		leader, err := resolveDeptLeader(resolver, deptID)
 		if err != nil {
+			if !errors.Is(err, ErrDeptLeaderNotFound) {
+				return nil, err
+			}
 			lastErr = err
 			continue
 		}
@@ -1055,7 +1221,7 @@ func extractRecordIDs(v any, skipType4 bool) []int64 {
 			return ids
 		}
 		var decoded any
-		if err := json.Unmarshal([]byte(s), &decoded); err == nil {
+		if err := jsoncodec.Unmarshal([]byte(s), &decoded); err == nil {
 			return extractRecordIDs(decoded, skipType4)
 		}
 	case []any:

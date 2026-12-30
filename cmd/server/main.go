@@ -7,6 +7,7 @@ import (
 	"modelorg-api/internal/config"
 	"modelorg-api/internal/database"
 	"modelorg-api/internal/router"
+	"modelorg-api/internal/service/automation"
 	"modelorg-api/internal/service/system"
 	"modelorg-api/internal/service/workflow"
 
@@ -34,6 +35,7 @@ func main() {
 		log.Fatalf("seed super admin: %v", err)
 	}
 	workflow.StartBackground(db, time.Duration(cfg.WorkerInterval)*time.Second)
+	automation.StartBackground(db, time.Duration(cfg.WorkerInterval)*time.Second)
 
 	r := router.New(cfg, db, ddlDB)
 	if err := r.Run(":" + cfg.AppPort); err != nil {

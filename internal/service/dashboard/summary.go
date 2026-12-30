@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/service/entity"
 
 	"gorm.io/gorm"
 )
@@ -65,7 +66,7 @@ func flowNamesByID(db *gorm.DB, flowIDs []int64) (map[int64]string, error) {
 }
 
 // GetSummary 汇总当前用户的工作台数据（指标、待办、最近流程）。
-func GetSummary(db *gorm.DB, uid int64) (Summary, error) {
+func GetSummary(db *gorm.DB, uid int64, isSuper bool) (Summary, error) {
 	out := Summary{Todos: make([]TodoItem, 0), Recents: make([]RecentItem, 0)}
 
 	if err := db.Model(&model.Entity{}).
@@ -135,25 +136,53 @@ func GetSummary(db *gorm.DB, uid int64) (Summary, error) {
 	if err != nil {
 		return out, err
 	}
+	titleAccess := make(map[int64]bool)
+	titleReadable := func(entityID int64) (bool, error) {
+		if readable, exists := titleAccess[entityID]; exists {
+			return readable, nil
+		}
+		readable, err := entity.CanViewEntityTitle(db, entityID, uid, isSuper)
+		if err != nil {
+			return false, err
+		}
+		titleAccess[entityID] = readable
+		return readable, nil
+	}
 
 	for _, task := range tasks {
 		instance, ok := taskInstances[task.InstanceID]
 		if !ok {
 			continue
 		}
+		readable, err := titleReadable(instance.EntityID)
+		if err != nil {
+			return out, err
+		}
+		title := ""
+		if readable {
+			title = instance.Title
+		}
 		out.Todos = append(out.Todos, TodoItem{
 			TaskID:     task.ID,
 			InstanceID: task.InstanceID,
-			Title:      instance.Title,
+			Title:      title,
 			FlowName:   flowNames[instance.FlowID],
 			NodeName:   task.NodeName,
 			CreateTime: task.CreateTime,
 		})
 	}
 	for _, instance := range recentInstances {
+		readable, err := titleReadable(instance.EntityID)
+		if err != nil {
+			return out, err
+		}
+		title := ""
+		if readable {
+			title = instance.Title
+		}
 		out.Recents = append(out.Recents, RecentItem{
 			InstanceID: instance.ID,
-			Title:      instance.Title,
+			Title:      title,
 			FlowName:   flowNames[instance.FlowID],
 			Status:     instance.Status,
 			UpdateTime: instance.UpdateTime,

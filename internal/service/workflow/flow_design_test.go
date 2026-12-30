@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -48,7 +49,7 @@ func TestNormalizeFlowJSON(t *testing.T) {
 		nodes[2]["nodeType"] != FlowNodeTypeNumEnd {
 		t.Fatalf("node types = %v/%v/%v", nodes[0]["nodeType"], nodes[1]["nodeType"], nodes[2]["nodeType"])
 	}
-	if nodes[1]["nodeX"] != float64(120) || nodes[1]["nodeY"] != float64(80) {
+	if nodes[1]["nodeX"] != json.Number("120") || nodes[1]["nodeY"] != json.Number("80") {
 		t.Fatalf("node layout lost: %+v", nodes[1])
 	}
 	prop, _ := asMap(nodes[1]["nodeProperty"])
@@ -74,6 +75,240 @@ func TestNormalizeFlowJSON(t *testing.T) {
 	}
 	if perm1["perm"] != "E" || perm1["hidden"] != false || perm1["editable"] != true {
 		t.Fatalf("editable perm = %+v", perm1)
+	}
+}
+
+func TestNormalizeFlowJSONFieldPermissionAllowCreate(t *testing.T) {
+	raw := []map[string]any{{
+		"nodeId": "approval", "nodeType": FlowNodeTypeNumApproval,
+		"nodeName": "审批", "nodeTo": []string{"end"},
+		"nodeProperty": map[string]any{
+			"fieldPrems": []any{
+				map[string]any{"fieldId": "amount", "perm": "E", "allowCreate": true},
+				map[string]any{"fieldId": "reason", "perm": "R", "allow_create": false},
+				map[string]any{"fieldId": "memo", "perm": "H"},
+			},
+		},
+	}}
+	nodes, err := normalizeFlowJSON(raw)
+	if err != nil {
+		t.Fatalf("normalizeFlowJSON error = %v", err)
+	}
+	prop, ok := asMap(nodes[0]["nodeProperty"])
+	if !ok {
+		t.Fatalf("nodeProperty = %+v", nodes[0]["nodeProperty"])
+	}
+	perms, _ := asSlice(prop["fieldPrems"])
+	if len(perms) != 3 {
+		t.Fatalf("fieldPrems = %+v", perms)
+	}
+	for index, expected := range []map[string]any{
+		{"fieldId": "amount", "perm": "E", "allowCreate": true},
+		{"fieldId": "reason", "perm": "R", "allowCreate": false},
+		{"fieldId": "memo", "perm": "H"},
+	} {
+		item, _ := asMap(perms[index])
+		for key, value := range expected {
+			if item[key] != value {
+				t.Fatalf("permission[%d].%s = %#v, want %#v: %+v", index, key, item[key], value, item)
+			}
+		}
+		if _, exists := item["allow_create"]; exists {
+			t.Fatalf("legacy allow_create survived normalization: %+v", item)
+		}
+	}
+}
+
+func TestNormalizeFlowJSONSanitizesExternalRequestConfig(t *testing.T) {
+	raw := []map[string]any{{
+		"nodeId":   "external",
+		"nodeType": FlowNodeTypeNumExternal,
+		"nodeTo":   []string{"end"},
+		"nodeProperty": map[string]any{
+			"credential":  "Bearer top-secret",
+			"requestBody": map[string]any{"raw": "top-body"},
+			"external_request_config": map[string]any{
+				"connection_id":        int64(3),
+				"operation_id":         int64(31),
+				"timeout_seconds":      9,
+				"failure_mode":         "route",
+				"failure_next_node_id": "end",
+				"credential":           "Bearer nested-secret",
+				"requestBody":          map[string]any{"raw": "nested-body"},
+				"responseBody":         map[string]any{"raw": "nested-response"},
+				"request_mapping": []any{map[string]any{
+					"target":     "payload",
+					"type":       "string",
+					"missing":    "default",
+					"default":    "x",
+					"credential": "Bearer mapping-secret",
+					"source": map[string]any{
+						"kind":       "field",
+						"field":      "memo",
+						"credential": "Bearer source-secret",
+						"extra":      "drop",
+					},
+				}},
+				"response_mapping": []any{map[string]any{
+					"source":       "result.invoice_no",
+					"target":       "invoice_no",
+					"missing":      "skip",
+					"responseBody": "drop-me",
+				}},
+			},
+		},
+	}}
+	nodes, err := normalizeFlowJSON(raw)
+	if err != nil {
+		t.Fatalf("normalizeFlowJSON error = %v", err)
+	}
+	prop, ok := asMap(nodes[0]["nodeProperty"])
+	if !ok {
+		t.Fatalf("node property = %+v", nodes[0]["nodeProperty"])
+	}
+	for _, key := range []string{"credential", "requestBody", "responseBody"} {
+		if _, exists := prop[key]; exists {
+			t.Fatalf("top-level sensitive key %s survived: %+v", key, prop)
+		}
+	}
+	config, ok := asMap(prop["externalRequestConfig"])
+	if !ok {
+		t.Fatalf("normalized externalRequestConfig = %+v", prop)
+	}
+	if id, parsed := int64Of(config["connectionId"]); !parsed || id != 3 {
+		t.Fatalf("connectionId = %+v", config["connectionId"])
+	}
+	if mode := firstString(config, "failureMode"); mode != "route" {
+		t.Fatalf("failureMode = %q", mode)
+	}
+	encoded, err := json.Marshal(prop)
+	if err != nil {
+		t.Fatalf("marshal property: %v", err)
+	}
+	text := string(encoded)
+	for _, banned := range []string{
+		"credential", "requestBody", "responseBody",
+		"top-secret", "nested-secret", "nested-body", "nested-response",
+		"mapping-secret", "source-secret", "drop-me", "external_request_config",
+	} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("property retained %q: %s", banned, text)
+		}
+	}
+	for _, required := range []string{
+		`"externalRequestConfig"`, `"connectionId"`, `"operationId"`,
+		`"requestMapping"`, `"responseMapping"`, `"failureNextNodeId"`,
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("property missing %s: %s", required, text)
+		}
+	}
+}
+
+func TestFlowNodeSanitizationCoversNestedFieldsEdgesAndEmptyProperties(t *testing.T) {
+	raw := []map[string]any{{
+		"nodeId": "external", "nodeType": FlowNodeTypeNumExternal,
+		"nodeTo":     []string{"end"},
+		"credential": "top-node-secret",
+		"nodeProperty": map[string]any{
+			"credential": "property-secret",
+			"fieldPrems": []any{map[string]any{
+				"fieldId": "memo", "perm": "E",
+				"credential": "permission-secret",
+			}},
+			"externalRequestConfig": map[string]any{
+				"connectionId": 1,
+				"operationId":  2,
+				"requestMapping": []any{map[string]any{
+					"target": "payload",
+					"source": map[string]any{
+						"kind": "literal",
+						"value": map[string]any{
+							"credential": "literal-secret",
+						},
+					},
+					"missing": "default",
+					"default": map[string]any{
+						"requestBody": "default-secret",
+					},
+				}},
+			},
+		},
+	}}
+	nodes, err := normalizeFlowJSON(raw)
+	if err != nil {
+		t.Fatalf("normalizeFlowJSON error = %v", err)
+	}
+	encoded, err := json.Marshal(nodes)
+	if err != nil {
+		t.Fatalf("marshal flow: %v", err)
+	}
+	for _, secret := range []string{
+		"top-node-secret", "property-secret", "permission-secret",
+		"literal-secret", "default-secret", "credential", "requestBody",
+	} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("flow retained %q: %s", secret, encoded)
+		}
+	}
+
+	onlySensitive, err := normalizeFlowJSON([]map[string]any{{
+		"nodeId": "approval", "nodeType": FlowNodeTypeNumApproval,
+		"nodeTo": []string{"end"}, "credential": "top-only-secret",
+		"nodeProperty": map[string]any{
+			"requestBody": map[string]any{"raw": "only-body-secret"},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("normalize only sensitive: %v", err)
+	}
+	encoded, err = json.Marshal(onlySensitive)
+	if err != nil {
+		t.Fatalf("marshal only sensitive nodes: %v", err)
+	}
+	for _, secret := range []string{
+		"top-only-secret", "only-body-secret", "requestBody",
+	} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("empty cleaned property retained %q: %s", secret, encoded)
+		}
+	}
+	prop, _ := asMap(onlySensitive[0]["nodeProperty"])
+	if len(prop) != 0 {
+		t.Fatalf("only sensitive nodeProperty = %+v", onlySensitive[0]["nodeProperty"])
+	}
+
+	normalizedDTOs, err := normalizeNodes([]FlowNodeDTO{{
+		NodeKey: "external", Name: "外部请求",
+		Type:        model.FlowNodeTypeExternal,
+		NodeTypeNum: FlowNodeTypeNumExternal,
+		NodePropertyJSON: map[string]any{
+			"fieldPrems": []any{map[string]any{
+				"fieldId": "memo", "perm": "E",
+				"responseBody": "field-response-secret",
+			}},
+			"credential": "dto-credential-secret",
+		},
+		EdgeJSON: map[string]any{
+			"nodeTo":      []string{"end"},
+			"credential":  "edge-credential-secret",
+			"requestBody": "edge-request-secret",
+		},
+	}})
+	if err != nil {
+		t.Fatalf("normalizeNodes error = %v", err)
+	}
+	encoded, err = json.Marshal(normalizedDTOs)
+	if err != nil {
+		t.Fatalf("marshal normalized DTOs: %v", err)
+	}
+	for _, secret := range []string{
+		"field-response-secret", "dto-credential-secret",
+		"edge-credential-secret", "edge-request-secret",
+	} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("normalized DTO retained %q: %s", secret, encoded)
+		}
 	}
 }
 
@@ -148,7 +383,7 @@ func TestNormalizeFlowJSONErrors(t *testing.T) {
 		},
 		{name: "unsupported gateway", raw: []any{map[string]any{"nodeId": "n", "nodeType": 2}}, want: ErrNodeTypeUnsupported},
 		{name: "unsupported parallel", raw: []any{map[string]any{"nodeId": "n", "nodeType": 5}}, want: ErrNodeTypeUnsupported},
-		{name: "invalid node type", raw: []any{map[string]any{"nodeId": "n", "nodeType": 8}}, want: ErrNodeTypeInvalid},
+		{name: "invalid node type", raw: []any{map[string]any{"nodeId": "n", "nodeType": 15}}, want: ErrNodeTypeInvalid},
 		{
 			name: "long node name",
 			raw:  []any{map[string]any{"nodeId": "n", "nodeType": 1, "nodeName": strings.Repeat("长", 129)}},

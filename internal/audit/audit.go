@@ -1,9 +1,8 @@
 package audit
 
 import (
-	"time"
-
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 
 	"gorm.io/gorm"
 )
@@ -18,6 +17,6 @@ func Record(db *gorm.DB, tableName string, pkID int64, event, field, oldValue, n
 		OldValue:   oldValue,
 		NewValue:   newValue,
 		CreateUID:  uid,
-		CreateTime: time.Now(),
+		CreateTime: apptime.FromDB(db),
 	}).Error
 }

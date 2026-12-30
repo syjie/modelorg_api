@@ -25,7 +25,9 @@ func loadUserEnabledMenus(db *gorm.DB, uid int64) ([]model.Menu, error) {
 		return []model.Menu{}, nil
 	}
 	menus := make([]model.Menu, 0)
-	if err := db.Where("id IN ? AND status = ?", grantedIDs, statusEnabled).Find(&menus).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Where("id IN ? AND status = ?", grantedIDs, statusEnabled).
+		Find(&menus).Error; err != nil {
 		return nil, err
 	}
 	return menus, nil
@@ -47,7 +49,8 @@ func userHasMenuTarget(db *gorm.DB, uid int64, targetType string, targetID int64
 // CheckRuntimeEntityAccess 校验应用端实体数据读写权限：目标实体必须已发布，普通用户需有指向该实体的启用菜单。
 func CheckRuntimeEntityAccess(db *gorm.DB, actor Actor, entityID int64) error {
 	var e model.Entity
-	if err := db.Select("id", "status").
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Select("id", "status").
 		First(&e, entityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrRuntimeForbidden
@@ -70,10 +73,12 @@ func CheckRuntimeEntityAccess(db *gorm.DB, actor Actor, entityID int64) error {
 	return nil
 }
 
-// CheckRuntimeEntitySchemaAccess 校验应用端表单元数据读取：目标必须已发布，普通用户使用实体菜单或该实体的已发布流程菜单。
+// CheckRuntimeEntitySchemaAccess 校验应用端表单元数据读取：目标必须已发布，
+// 普通用户可使用实体菜单、绑定目标的已发布流程菜单，或绑定其主表且引用该明细实体的已发布流程菜单。
 func CheckRuntimeEntitySchemaAccess(db *gorm.DB, actor Actor, entityID int64) error {
 	var e model.Entity
-	if err := db.Select("id", "status").
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Select("id", "status").
 		First(&e, entityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrRuntimeForbidden
@@ -107,9 +112,43 @@ func CheckRuntimeEntitySchemaAccess(db *gorm.DB, actor Actor, entityID int64) er
 		return ErrRuntimeForbidden
 	}
 	var count int64
-	if err := db.Model(&model.FlowDefinition{}).
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.FlowDefinition{}).
 		Where("id IN ? AND entity_id = ? AND status = ?",
 			flowIDs, entityID, model.FlowStatusPublished).
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	var parentIDs []int64
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.EntityRelation{}).
+		Where(
+			"target_entity_id = ? AND type IN ?",
+			entityID,
+			[]string{"master_detail", "masterDetail", "subform"},
+		).
+		Distinct().
+		Pluck("entity_id", &parentIDs).Error; err != nil {
+		return err
+	}
+	if len(parentIDs) == 0 {
+		return ErrRuntimeForbidden
+	}
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.FlowDefinition{}).
+		Joins(
+			"JOIN ya_entity parent_entity ON parent_entity.id = ya_flow_definition.entity_id",
+		).
+		Where(
+			"ya_flow_definition.id IN ? AND ya_flow_definition.entity_id IN ? AND ya_flow_definition.status = ? AND parent_entity.status = ?",
+			flowIDs,
+			parentIDs,
+			model.FlowStatusPublished,
+			model.EntityStatusPublished,
+		).
 		Count(&count).Error; err != nil {
 		return err
 	}
@@ -122,7 +161,8 @@ func CheckRuntimeEntitySchemaAccess(db *gorm.DB, actor Actor, entityID int64) er
 // CheckRuntimeFlowAccess 校验应用端流程发起/读取权限：流程及其绑定实体必须已发布，普通用户需有指向该流程的启用菜单。
 func CheckRuntimeFlowAccess(db *gorm.DB, actor Actor, flowID int64) error {
 	var flow model.FlowDefinition
-	if err := db.Select("id", "status", "entity_id").
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Select("id", "status", "entity_id").
 		First(&flow, flowID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrRuntimeForbidden
@@ -133,7 +173,9 @@ func CheckRuntimeFlowAccess(db *gorm.DB, actor Actor, flowID int64) error {
 		return ErrRuntimeForbidden
 	}
 	var entity model.Entity
-	if err := db.Select("id", "status").First(&entity, flow.EntityID).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Select("id", "status").
+		First(&entity, flow.EntityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrRuntimeForbidden
 		}
@@ -142,6 +184,14 @@ func CheckRuntimeFlowAccess(db *gorm.DB, actor Actor, flowID int64) error {
 	if entity.Status != model.EntityStatusPublished {
 		return ErrRuntimeForbidden
 	}
+	if actor.IsSuper {
+		return nil
+	}
+	return CheckRuntimeFlowMenuAccess(db, actor, flowID)
+}
+
+// CheckRuntimeFlowMenuAccess 校验普通用户是否获得应用端指定流程的启用菜单。
+func CheckRuntimeFlowMenuAccess(db *gorm.DB, actor Actor, flowID int64) error {
 	if actor.IsSuper {
 		return nil
 	}

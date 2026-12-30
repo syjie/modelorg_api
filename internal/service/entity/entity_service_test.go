@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"modelorg-api/internal/model"
 )
 
 func TestValidateEntityName(t *testing.T) {
@@ -40,5 +42,17 @@ func TestJSONBText(t *testing.T) {
 	text, err = jsonbText([]int64{})
 	if err != nil || text != "[]" {
 		t.Fatalf("空数组 got %q err %v", text, err)
+	}
+}
+
+func TestEntityUserDisplayName(t *testing.T) {
+	if got := entityUserDisplayName(model.User{Nickname: " 张三 ", Username: "zhangsan"}); got != "张三" {
+		t.Fatalf("nickname display = %q, want 张三", got)
+	}
+	if got := entityUserDisplayName(model.User{Nickname: "  ", Username: " zhangsan "}); got != "zhangsan" {
+		t.Fatalf("username fallback = %q, want zhangsan", got)
+	}
+	if got := entityUserDisplayName(model.User{}); got != "" {
+		t.Fatalf("empty display = %q, want empty", got)
 	}
 }

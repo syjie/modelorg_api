@@ -1,11 +1,22 @@
 package entity
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	"modelorg-api/internal/model"
 )
+
+func TestNumberPrecisionScaleAcceptsJSONNumbers(t *testing.T) {
+	precision, scale := numberPrecisionScale(map[string]any{
+		"precision": json.Number("20"),
+		"scale":     json.Number("4"),
+	})
+	if precision != 20 || scale != 4 {
+		t.Fatalf("precision/scale = (%d,%d), want (20,4)", precision, scale)
+	}
+}
 
 func field(t, field string, props map[string]any) *model.EntityField {
 	return &model.EntityField{Field: field, Type: t, PropsJSON: props}

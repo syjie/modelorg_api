@@ -23,6 +23,7 @@ func flowTaskForTest(instanceID int64, version int, nodeKey string, assignee int
 func TestComputePermissions(t *testing.T) {
 	nodes := []FlowNodeDTO{
 		{NodeKey: "approval", Name: "审批", Type: model.FlowNodeTypeApproval},
+		{NodeKey: "handle", Name: "办理", Type: model.FlowNodeTypeHandle},
 		{NodeKey: "strict", Name: "不可驳回", Type: model.FlowNodeTypeApproval, SettingsJSON: &NodeSettings{AllowReject: boolPtr(false)}},
 	}
 
@@ -91,6 +92,18 @@ func TestComputePermissions(t *testing.T) {
 		p := ComputePermissions(inst, nodes, tasks, 20, false)
 		if !p.CanHandle || !p.CanApprove || p.CanReject {
 			t.Fatalf("strict node permissions = %+v", p)
+		}
+	})
+
+	t.Run("handle node can complete but cannot approve or reject", func(t *testing.T) {
+		inst := &model.FlowInstance{
+			ID: 1, Status: model.FlowInstanceStatusRunning, CurrentNodeKey: "handle",
+			ApplicantUID: 10, Version: 1,
+		}
+		tasks := []model.FlowTask{flowTaskForTest(1, 1, "handle", 20, model.FlowTaskStatusPending, true)}
+		p := ComputePermissions(inst, nodes, tasks, 20, false)
+		if !p.CanHandle || p.CanApprove || p.CanReject {
+			t.Fatalf("handle node permissions = %+v", p)
 		}
 	})
 

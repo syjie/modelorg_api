@@ -85,7 +85,7 @@ func reconcileFlowNode(old *FlowNodeDTO, node FlowNodeDTO) (FlowNodeDTO, error) 
 		settings = copyNodeSettings(*node.SettingsJSON)
 	}
 
-	if nodeTypeNum == FlowNodeTypeNumApproval {
+	if nodeTypeNum == FlowNodeTypeNumApproval || nodeTypeNum == FlowNodeTypeNumHandle {
 		if err := reconcileAllowReject(old, &node, &oldSettings, &settings, prop, node.NodePropertyJSON); err != nil {
 			return FlowNodeDTO{}, err
 		}
@@ -105,7 +105,8 @@ func reconcileFlowNode(old *FlowNodeDTO, node FlowNodeDTO) (FlowNodeDTO, error) 
 		}
 	}
 
-	if nodeTypeNum == FlowNodeTypeNumApproval || nodeTypeNum == FlowNodeTypeNumCC {
+	if nodeTypeNum == FlowNodeTypeNumApproval || nodeTypeNum == FlowNodeTypeNumHandle ||
+		nodeTypeNum == FlowNodeTypeNumCC {
 		if err := reconcileApproverConfig(old, &node, prop, node.NodePropertyJSON, nodeTypeNum); err != nil {
 			return FlowNodeDTO{}, err
 		}
@@ -386,6 +387,19 @@ func reconcileNextNodeTarget(
 	}
 	edgeChanged := edgeDeclared && !equalStringSlices(newEdgeTo, oldEdgeTo)
 	if !settingChanged && !edgeChanged {
+		return nil
+	}
+	nodeTypeNum := node.NodeTypeNum
+	if nodeTypeNum <= 0 {
+		nodeTypeNum = nodeTypeNumFromString(node.Type)
+	}
+	if nodeTypeNum == FlowNodeTypeNumFork && edgeDeclared {
+		targets := uniqueStrings(newEdgeTo)
+		settings.NextNodeKey = sliceValueAt(targets, 0)
+		delete(*edge, "nodeTo")
+		if len(targets) > 0 {
+			(*edge)["nodeTo"] = targets
+		}
 		return nil
 	}
 	newEdgeTarget := sliceValueAt(newEdgeTo, 0)
@@ -1159,7 +1173,8 @@ func approverConflictSummary(prop map[string]any) string {
 }
 
 func applyApproverConfigForOutput(prop map[string]any, node FlowNodeDTO, nodeTypeNum int) {
-	if nodeTypeNum != FlowNodeTypeNumApproval && nodeTypeNum != FlowNodeTypeNumCC {
+	if nodeTypeNum != FlowNodeTypeNumApproval && nodeTypeNum != FlowNodeTypeNumHandle &&
+		nodeTypeNum != FlowNodeTypeNumCC {
 		return
 	}
 	if approverDTOMatchesProp(node, prop, nodeTypeNum) {

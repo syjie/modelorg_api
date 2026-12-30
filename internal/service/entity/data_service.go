@@ -1,9 +1,10 @@
 package entity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
 	"net"
 	"regexp"
 	"strconv"
@@ -11,21 +12,33 @@ import (
 	"time"
 
 	"modelorg-api/internal/audit"
+	"modelorg-api/internal/formula"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
+	"modelorg-api/internal/pkg/decimal"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
-	ErrNoPermission       = errors.New("无权限操作该实体")
-	ErrRecordNotFound     = errors.New("记录不存在")
-	ErrRecordDeleted      = errors.New("记录已删除")
-	ErrVersionConflict    = errors.New("记录已被他人修改，请刷新后重试")
-	ErrUnknownField       = errors.New("字段不存在或已停用")
-	ErrEntityNotPublished = errors.New("实体未发布，无法操作数据")
-	ErrTitleTooLong       = errors.New("标题不能超过 255 个字符")
-	ErrValidateFailed     = errors.New("校验不通过")
-	ErrMasterDetailChild  = errors.New("masterDetail 不产生父表列")
+	ErrNoPermission            = errors.New("无权限操作该实体")
+	ErrRecordNotFound          = errors.New("记录不存在")
+	ErrRecordDeleted           = errors.New("记录已删除")
+	ErrVersionConflict         = errors.New("记录已被他人修改，请刷新后重试")
+	ErrUnknownField            = errors.New("字段不存在或已停用")
+	ErrEntityNotPublished      = errors.New("实体未发布，无法操作数据")
+	ErrTitleTooLong            = errors.New("标题不能超过 255 个字符")
+	ErrValidateFailed          = errors.New("校验不通过")
+	ErrMasterDetailChild       = errors.New("masterDetail 不产生父表列")
+	ErrMasterDetailOwnership   = errors.New("明细记录不存在或不属于当前主记录")
+	ErrMasterDetailRequest     = errors.New("主从写入请求不合法")
+	ErrMasterDetailReadOnly    = errors.New("禁止直接提交 master_id 修改明细归属")
+	ErrMasterDetailIdempotency = errors.New("同一请求标识对应了不同的写入内容")
+	ErrComputedFieldReadonly   = errors.New("计算字段由公式自动生成，不可手动写入")
+	ErrUniqueConflict          = errors.New("唯一性冲突")
+	ErrUniqueRuleNotFound      = errors.New("唯一规则不存在")
+	ErrMaintenanceTaskNotFound = errors.New("维护任务不存在")
 )
 
 // RecordPage 记录分页结果。
@@ -45,7 +58,10 @@ func CanAccessEntity(db *gorm.DB, e *model.Entity, uid int64, isSuper bool, perm
 		return fmt.Errorf("权限类型不合法：%s", perm)
 	}
 	var count int64
-	if err := db.Model(&model.EntityAcl{}).Where("entity_id = ?", e.ID).Count(&count).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.EntityAcl{}).
+		Where("entity_id = ?", e.ID).
+		Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
@@ -56,7 +72,8 @@ func CanAccessEntity(db *gorm.DB, e *model.Entity, uid int64, isSuper bool, perm
 		return err
 	}
 	var granted int64
-	if err := db.Model(&model.EntityAcl{}).
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Model(&model.EntityAcl{}).
 		Where("entity_id = ? AND role_id IN ? AND "+perm+" = true", e.ID, roleIDs).
 		Count(&granted).Error; err != nil {
 		return err
@@ -70,7 +87,10 @@ func CanAccessEntity(db *gorm.DB, e *model.Entity, uid int64, isSuper bool, perm
 // UserRoleIDs 用户角色 ID 列表。
 func UserRoleIDs(db *gorm.DB, uid int64) ([]int64, error) {
 	var ids []int64
-	if err := db.Table("ya_user_role").Where("user_id = ?", uid).Pluck("role_id", &ids).Error; err != nil {
+	if err := db.Session(&gorm.Session{NewDB: true}).
+		Table("ya_user_role").
+		Where("user_id = ?", uid).
+		Pluck("role_id", &ids).Error; err != nil {
 		return nil, err
 	}
 	return ids, nil
@@ -78,14 +98,39 @@ func UserRoleIDs(db *gorm.DB, uid int64) ([]int64, error) {
 
 // CreateRecord 新建实体记录（字段白名单 + 校验 + 默认值 + 流水号）。
 func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, data map[string]any) (int64, error) {
+	db = apptime.WithDB(db, apptime.FromDB(db))
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_create"); err != nil {
 		return 0, err
 	}
 	if err := rejectDraftData(e); err != nil {
 		return 0, err
 	}
+	if err := rejectMasterOwnershipKey(data); err != nil {
+		return 0, err
+	}
+	policy, err := LoadRuntimeFieldPolicyForOperation(db, e, fields, uid, isSuper, "can_create")
+	if err != nil {
+		return 0, err
+	}
+	if err := validateWritablePatch(policy, fields, data, e); err != nil {
+		return 0, err
+	}
+	if err := rejectComputedFieldPatch(fields, data); err != nil {
+		return 0, err
+	}
 	var recordID int64
 	if err := db.Transaction(func(tx *gorm.DB) error {
+		detail := &EntityDetail{Entity: e, Fields: fields}
+		prepared := prepareCreateValues(fields, data, uid, deptID, apptime.FromDB(tx))
+		values, err := EvaluateEntityValues(
+			tx, detail, policy, prepared, uid, deptID, isSuper, nil,
+		)
+		if err != nil {
+			return err
+		}
+		if err := validateLookupReferences(tx, e, fields, uid, deptID, isSuper, values); err != nil {
+			return err
+		}
 		insert := make(map[string]any, len(fields)+6)
 		for _, f := range fields {
 			if f.Status != model.FieldStatusEnabled {
@@ -94,12 +139,7 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 			if f.Type == "masterDetail" {
 				continue // 子表数据走从实体，父表不落列
 			}
-			v, has := data[f.Field]
-			if !has || isEmpty(v) {
-				if defaultValue := ComputeDefault(&f, uid, deptID); defaultValue != nil {
-					v = defaultValue
-				}
-			}
+			v := values[f.Field]
 			if f.Type == "serial" {
 				seq, err := NextSerial(tx, e.ID, f.Field, f.PropsJSON)
 				if err != nil {
@@ -121,33 +161,210 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				insert[k] = vv
 			}
 		}
-		insert["title"] = titleOf(data, fields, insert, e)
+		insert["title"] = titleOf(values, fields, insert, e)
 		insert["owner"] = uid
 		insert["owner_dept"] = deptID
 		insert["create_uid"] = uid
 		insert["update_uid"] = uid
-		id, err := rawInsertReturningID(tx, EntityTableName(e.APIName), insert)
-		if err != nil {
+		// PostgreSQL 唯一冲突后先回滚保存点，外层事务才能读取冲突规则。
+		if err := tx.Transaction(func(write *gorm.DB) error {
+			id, err := rawInsertReturningID(write, EntityTableName(e.APIName), insert)
+			recordID = id
+			return err
+		}); err != nil {
+			return mapUniqueRuleViolation(tx, e, err)
+		}
+		for _, field := range fields {
+			if field.Type == "masterDetail" && field.Status == model.FieldStatusEnabled {
+				if err := validateMasterDetailRowCounts(tx, e.ID, recordID); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", titleOf(values, fields, insert, e), uid); err != nil {
 			return err
 		}
-		recordID = id
-		return audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", titleOf(data, fields, insert, e), uid)
+		changeKey := fmt.Sprintf("create-%d", recordID)
+		if err := enqueueRecordAutomationRuns(tx, e, recordID, "create", nil, changeKey, uid); err != nil {
+			return err
+		}
+		return enqueueDateAutomationRuns(
+			tx, e, recordID, values, automationFieldNames(fields), changeKey, uid,
+		)
 	}); err != nil {
 		return 0, err
 	}
 	return recordID, nil
 }
 
+func prepareCreateValues(
+	fields []model.EntityField,
+	data map[string]any,
+	uid, deptID int64,
+	now time.Time,
+) map[string]any {
+	prepared := cloneMap(data)
+	for index := range fields {
+		field := &fields[index]
+		if field.Status != model.FieldStatusEnabled || field.Type == "masterDetail" {
+			continue
+		}
+		if value, exists := prepared[field.Field]; exists && !isEmpty(value) {
+			continue
+		}
+		if defaultValue := ComputeDefaultAt(field, uid, deptID, now); defaultValue != nil {
+			prepared[field.Field] = defaultValue
+		}
+	}
+	return prepared
+}
+
 // UpdateRecord 更新记录（单格 patch 或整行 patch；字段白名单 + 乐观锁 + 审计）。
 func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, recordID int64, patch map[string]any, expectTime any) error {
+	if expectTime == nil {
+		return fmt.Errorf("%w：更新记录必须携带 update_time", ErrValidateFailed)
+	}
+	return updateRecord(db, e, fields, uid, deptID, isSuper, recordID, patch, expectTime, true)
+}
+
+// UpdateRecordByAutomation 供自动化执行器写入经授权的目标记录。
+// 仍执行实体与字段权限、规则和唯一约束校验；事务内先锁定目标行，保证并发动作顺序执行。
+func UpdateRecordByAutomation(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, recordID int64, patch map[string]any) error {
+	table := EntityTableName(e.APIName)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var lockedID int64
+		err := recordScope(tx, e, uid, deptID, isSuper).
+			Table(table).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").
+			Where("id = ? AND is_deleted = 0", recordID).
+			Take(&lockedID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrRecordNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if lockedID == 0 {
+			return ErrRecordNotFound
+		}
+		return updateRecordWithoutVersionCheck(
+			tx, e, fields, uid, deptID, isSuper, recordID, patch,
+		)
+	})
+}
+
+// ValidateAutomationUpdate performs the same permission, record-scope and
+// writable-field checks as UpdateRecordByAutomation without writing data.
+// It is used by read-only simulations to report the failure a real run would hit.
+func ValidateAutomationUpdate(
+	db *gorm.DB,
+	e *model.Entity,
+	fields []model.EntityField,
+	uid, deptID int64,
+	isSuper bool,
+	recordID int64,
+	patch map[string]any,
+) error {
+	if err := ValidateAutomationUpdateFields(
+		db, e, fields, uid, isSuper, patch,
+	); err != nil {
+		return err
+	}
+	var lockedID int64
+	err := recordScope(db, e, uid, deptID, isSuper).
+		Table(EntityTableName(e.APIName)).
+		Select("id").
+		Where("id = ? AND is_deleted = 0", recordID).
+		Take(&lockedID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrRecordNotFound
+	}
+	return err
+}
+
+// ValidateAutomationUpdateFields validates entity access and writable target
+// fields without requiring a persisted record. Read-only simulation uses it for
+// updates to the current in-memory record.
+func ValidateAutomationUpdateFields(
+	db *gorm.DB,
+	e *model.Entity,
+	fields []model.EntityField,
+	uid int64,
+	isSuper bool,
+	patch map[string]any,
+) error {
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_edit"); err != nil {
 		return err
 	}
 	if err := rejectDraftData(e); err != nil {
 		return err
 	}
+	if err := rejectMasterOwnershipKey(patch); err != nil {
+		return err
+	}
+	policy, err := LoadRuntimeFieldPolicyForOperation(
+		db, e, fields, uid, isSuper, "can_edit",
+	)
+	if err != nil {
+		return err
+	}
+	if err := validateWritablePatch(policy, fields, patch, e); err != nil {
+		return err
+	}
+	if err := rejectComputedFieldPatch(fields, patch); err != nil {
+		return err
+	}
+	return nil
+}
+
+// updateRecordWithoutVersionCheck 仅供已在事务内锁定记录的内部写入复用，不允许直接暴露给接口。
+func updateRecordWithoutVersionCheck(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, recordID int64, patch map[string]any) error {
+	return updateRecord(db, e, fields, uid, deptID, isSuper, recordID, patch, nil, false)
+}
+
+func updateRecord(
+	db *gorm.DB,
+	e *model.Entity,
+	fields []model.EntityField,
+	uid, deptID int64,
+	isSuper bool,
+	recordID int64,
+	patch map[string]any,
+	expectTime any,
+	checkVersion bool,
+) error {
+	db = apptime.WithDB(db, apptime.FromDB(db))
+	if err := CanAccessEntity(db, e, uid, isSuper, "can_edit"); err != nil {
+		return err
+	}
+	if err := rejectDraftData(e); err != nil {
+		return err
+	}
+	if err := rejectMasterOwnershipKey(patch); err != nil {
+		return err
+	}
+	policy, err := LoadRuntimeFieldPolicyForOperation(db, e, fields, uid, isSuper, "can_edit")
+	if err != nil {
+		return err
+	}
+	if err := validateWritablePatch(policy, fields, patch, e); err != nil {
+		return err
+	}
+	if err := rejectComputedFieldPatch(fields, patch); err != nil {
+		return err
+	}
 	table := EntityTableName(e.APIName)
 	return db.Transaction(func(tx *gorm.DB) error {
+		var expectedTime time.Time
+		if checkVersion {
+			parsed, ok := parseTime(expectTime)
+			if !ok {
+				return errors.New("update_time 格式不正确")
+			}
+			expectedTime = parsed
+		}
 		var old map[string]any
 		if err := recordScope(tx, e, uid, deptID, isSuper).Table(table).
 			Where("id = ? AND is_deleted = 0", recordID).Scan(&old).Error; err != nil {
@@ -156,18 +373,53 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 		if old == nil {
 			return ErrRecordNotFound
 		}
-		if expectTime != nil {
-			expected, ok := parseTime(expectTime)
-			if !ok {
-				return errors.New("update_time 格式不正确")
-			}
-			cur, _ := parseTime(old["update_time"])
-			if !expected.Equal(cur) {
+		if masterID, _ := toInt64Safe(old["master_id"]); checkVersion && masterID > 0 {
+			return ErrMasterDetailOwnership
+		}
+		if checkVersion {
+			current, ok := parseTime(old["update_time"])
+			if !ok || !expectedTime.Equal(current) {
 				return ErrVersionConflict
 			}
 		}
 
-		updates, err := buildRecordUpdates(fields, patch)
+		previousValues := recordRuleValues(fields, old)
+		merged := cloneMap(previousValues)
+		merged["id"] = recordID
+		changedFields := make(map[string]bool, len(patch))
+		for key, value := range patch {
+			if key == "title" {
+				continue
+			}
+			if _, exists := fieldIndex(fields)[key]; exists {
+				merged[key] = value
+				if !sameJSONValue(previousValues[key], value) {
+					changedFields[key] = true
+				}
+			}
+		}
+		beforeRules := cloneMap(merged)
+		detail := &EntityDetail{Entity: e, Fields: fields}
+		ruleValues, err := EvaluateEntityValues(
+			tx, detail, policy, merged, uid, deptID, isSuper, changedFields,
+		)
+		if err != nil {
+			return err
+		}
+		effectivePatch := cloneMap(patch)
+		for _, field := range fields {
+			if field.Status != model.FieldStatusEnabled {
+				continue
+			}
+			if sameJSONValue(beforeRules[field.Field], ruleValues[field.Field]) {
+				continue
+			}
+			effectivePatch[field.Field] = ruleValues[field.Field]
+		}
+		if err := validateLookupReferences(tx, e, fields, uid, deptID, isSuper, effectivePatch); err != nil {
+			return err
+		}
+		updates, err := buildRecordUpdates(fields, effectivePatch)
 		if err != nil {
 			return err
 		}
@@ -176,10 +428,21 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 			dbUpdates[k] = columnUpdateValue(v)
 		}
 		dbUpdates["update_uid"] = uid
-		dbUpdates["update_time"] = time.Now()
-		res := tx.Table(table).Where("id = ? AND is_deleted = 0", recordID).Updates(dbUpdates)
-		if res.Error != nil {
+		updateTime := apptime.FromDB(tx)
+		if current, ok := parseTime(old["update_time"]); ok && !updateTime.After(current) {
+			updateTime = current.Add(time.Microsecond)
+		}
+		dbUpdates["update_time"] = updateTime
+		updateQuery := tx.Table(table).Where("id = ? AND is_deleted = 0", recordID)
+		if checkVersion {
+			updateQuery = updateQuery.Where("update_time = ?", expectedTime)
+		}
+		var res *gorm.DB
+		if err := tx.Transaction(func(*gorm.DB) error {
+			res = updateQuery.Updates(dbUpdates)
 			return res.Error
+		}); err != nil {
+			return mapUniqueRuleViolation(tx, e, err)
 		}
 		if res.RowsAffected == 0 {
 			// 乐观锁场景：行已不存在或并发已改
@@ -199,8 +462,94 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				return err
 			}
 		}
-		return nil
+		fieldByKey := fieldIndex(fields)
+		changedAutomationFields := make([]string, 0, len(effectivePatch))
+		for key := range effectivePatch {
+			field, exists := fieldByKey[key]
+			if !exists || field.Status != model.FieldStatusEnabled {
+				continue
+			}
+			if !sameJSONValue(previousValues[key], ruleValues[key]) {
+				changedAutomationFields = append(changedAutomationFields, key)
+			}
+		}
+		if len(changedAutomationFields) == 0 {
+			return nil
+		}
+		if err := cancelDateAutomationRuns(
+			tx, e, recordID, changedAutomationFields,
+			"日期已调整，原计划已取消", updateTime,
+		); err != nil {
+			return err
+		}
+		changeKey := fmt.Sprintf("update-%d", updateTime.UnixNano())
+		if err := enqueueRecordAutomationRuns(
+			tx, e, recordID, "update", changedAutomationFields, changeKey, uid,
+		); err != nil {
+			return err
+		}
+		return enqueueDateAutomationRuns(
+			tx, e, recordID, ruleValues, changedAutomationFields, changeKey, uid,
+		)
 	})
+}
+
+// GetRecordForAutomation 返回流程条件、审批人等服务端执行所需的完整记录。
+// 该方法仍校验实体操作权和记录级范围，但不裁剪字段；返回值不得直接作为接口响应。
+func GetRecordForAutomation(
+	db *gorm.DB,
+	e *model.Entity,
+	fields []model.EntityField,
+	recordID, uid, deptID int64,
+	isSuper bool,
+) (map[string]any, error) {
+	if err := CanAccessEntity(db, e, uid, isSuper, "can_view"); err != nil {
+		return nil, err
+	}
+	if err := rejectDraftData(e); err != nil {
+		return nil, err
+	}
+	var row map[string]any
+	if err := recordScope(db, e, uid, deptID, isSuper).
+		Table(EntityTableName(e.APIName)).
+		Where("id = ? AND is_deleted = 0", recordID).
+		Scan(&row).Error; err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, ErrRecordNotFound
+	}
+	normalizeRowForFields(row, fields)
+	return row, nil
+}
+
+// CanAccessRecord 校验实体操作权、发布状态和记录级范围，不读取业务字段。
+func CanAccessRecord(
+	db *gorm.DB,
+	e *model.Entity,
+	recordID, uid, deptID int64,
+	isSuper bool,
+) error {
+	if err := CanAccessEntity(db, e, uid, isSuper, "can_view"); err != nil {
+		return err
+	}
+	if err := rejectDraftData(e); err != nil {
+		return err
+	}
+	if recordID <= 0 {
+		return ErrRecordNotFound
+	}
+	var count int64
+	if err := recordScope(db, e, uid, deptID, isSuper).
+		Table(EntityTableName(e.APIName)).
+		Where("id = ? AND is_deleted = 0", recordID).
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrRecordNotFound
+	}
+	return nil
 }
 
 // GetRecord 记录详情。
@@ -211,6 +560,11 @@ func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relatio
 	if err := rejectDraftData(e); err != nil {
 		return nil, err
 	}
+	policy, err := LoadRuntimeFieldPolicyForOperation(db, e, fields, uid, isSuper, "can_view")
+	if err != nil {
+		return nil, err
+	}
+	readableFields := NewFieldVisibility(policy, fields).ReadableFields(fields)
 	var row map[string]any
 	if err := recordScope(db, e, uid, deptID, isSuper).Table(EntityTableName(e.APIName)).
 		Where("id = ? AND is_deleted = 0", recordID).Scan(&row).Error; err != nil {
@@ -219,8 +573,12 @@ func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relatio
 	if row == nil {
 		return nil, ErrRecordNotFound
 	}
-	normalizeRowForFields(row, fields)
-	if err := resolveLookupTitles(db, fields, relations, []map[string]any{row}); err != nil {
+	normalizeRowForFields(row, readableFields)
+	removeRestrictedFields(policy, fields, row)
+	if !EntityTitleReadable(policy, e, fields) {
+		delete(row, "title")
+	}
+	if err := resolveLookupTitles(db, readableFields, relations, []map[string]any{row}, uid, deptID, isSuper); err != nil {
 		return nil, err
 	}
 	return row, nil
@@ -235,6 +593,17 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 	if err := rejectDraftData(e); err != nil {
 		return RecordPage{}, err
 	}
+	policy, err := LoadRuntimeFieldPolicyForOperation(db, e, fields, uid, isSuper, "can_view")
+	if err != nil {
+		return RecordPage{}, err
+	}
+	if err := validateQueryFieldAccess(policy, fields, filters, sort, e); err != nil {
+		return RecordPage{}, err
+	}
+	if keyword != "" && !EntityTitleReadable(policy, e, fields) {
+		return RecordPage{}, ErrNoPermission
+	}
+	readableFields := NewFieldVisibility(policy, fields).ReadableFields(fields)
 	if page < 1 {
 		page = 1
 	}
@@ -252,7 +621,7 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 	if sort == "" {
 		sort = "-update_time"
 	}
-	order := buildOrder(sort)
+	order := buildOrder(sort, fields)
 
 	result := RecordPage{List: make([]map[string]any, 0)}
 	if err := q.Count(&result.Total).Error; err != nil {
@@ -262,9 +631,13 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 		return result, err
 	}
 	for _, row := range result.List {
-		normalizeRowForFields(row, fields)
+		normalizeRowForFields(row, readableFields)
+		removeRestrictedFields(policy, fields, row)
+		if !EntityTitleReadable(policy, e, fields) {
+			delete(row, "title")
+		}
 	}
-	if err := resolveLookupTitles(db, fields, relations, result.List); err != nil {
+	if err := resolveLookupTitles(db, readableFields, relations, result.List, uid, deptID, isSuper); err != nil {
 		return result, err
 	}
 	return result, nil
@@ -272,6 +645,10 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 
 // DeleteRecord 软删除记录。
 func DeleteRecord(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool, recordID int64) error {
+	return deleteRecord(db, e, uid, deptID, isSuper, recordID, 0)
+}
+
+func deleteRecord(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool, recordID, parentID int64) error {
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_delete"); err != nil {
 		return err
 	}
@@ -279,16 +656,330 @@ func DeleteRecord(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool,
 		return err
 	}
 	table := EntityTableName(e.APIName)
-	res := recordScope(db, e, uid, deptID, isSuper).Table(table).
-		Where("id = ? AND is_deleted = 0", recordID).
-		Updates(map[string]any{"is_deleted": 1, "update_uid": uid, "update_time": time.Now()})
-	if res.Error != nil {
-		return res.Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		var rows []map[string]any
+		if err := recordScope(tx, e, uid, deptID, isSuper).Table(table).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND is_deleted = 0", recordID).Limit(1).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return ErrRecordNotFound
+		}
+		if masterID, _ := toInt64Safe(rows[0]["master_id"]); masterID != parentID {
+			return ErrMasterDetailOwnership
+		}
+		if err := deleteMasterDetailChildren(tx, e.ID, recordID, uid, deptID, isSuper, 0); err != nil {
+			return err
+		}
+		res := tx.Table(table).
+			Where("id = ? AND is_deleted = 0", recordID).
+			Updates(map[string]any{"is_deleted": 1, "update_uid": uid, "update_time": time.Now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrRecordNotFound
+		}
+		return audit.Record(tx, table, recordID, model.LogEventDelete, "record", "", "1", uid)
+	})
+}
+
+// RestoreRecord 恢复软删除记录，并重新触发数据库唯一约束校验。
+func RestoreRecord(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool, recordID int64) error {
+	if err := CanAccessEntity(db, e, uid, isSuper, "can_edit"); err != nil {
+		return err
 	}
-	if res.RowsAffected == 0 {
-		return ErrRecordNotFound
+	if err := rejectDraftData(e); err != nil {
+		return err
 	}
-	return audit.Record(db, table, recordID, model.LogEventDelete, "record", "", "1", uid)
+	table := EntityTableName(e.APIName)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var rows []map[string]any
+		if err := recordScope(tx, e, uid, deptID, isSuper).Table(table).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND is_deleted = 1", recordID).Limit(1).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return ErrRecordNotFound
+		}
+		if masterID, _ := toInt64Safe(rows[0]["master_id"]); masterID > 0 {
+			return ErrMasterDetailOwnership
+		}
+		var res *gorm.DB
+		if err := tx.Transaction(func(write *gorm.DB) error {
+			res = write.Table(table).Where("id = ? AND is_deleted = 1", recordID).
+				Updates(map[string]any{
+					"is_deleted": 0, "update_uid": uid, "update_time": time.Now(),
+				})
+			return res.Error
+		}); err != nil {
+			return mapUniqueRuleViolation(tx, e, err)
+		}
+		if res.RowsAffected == 0 {
+			return ErrVersionConflict
+		}
+		return audit.Record(
+			tx, table, recordID, model.LogEventUpdate,
+			"is_deleted", "1", "0", uid,
+		)
+	})
+}
+
+func recordRuleValues(fields []model.EntityField, row map[string]any) map[string]any {
+	copyRow := make(map[string]any, len(row))
+	for key, value := range row {
+		copyRow[key] = value
+	}
+	normalizeRowForFields(copyRow, fields)
+	result := make(map[string]any, len(fields))
+	for _, field := range fields {
+		if field.Type == "lookup" {
+			if _, exists := copyRow[field.Field]; !exists {
+				if id, ok := copyRow[field.Field+"_id"]; ok {
+					copyRow[field.Field] = id
+				}
+			}
+		}
+		if value, exists := copyRow[field.Field]; exists {
+			result[field.Field] = value
+		}
+	}
+	return result
+}
+
+// applyLookupWriteback 在关联值被选择或规则赋值后复制授权来源字段到本实体真实列。
+func applyLookupWriteback(
+	db *gorm.DB,
+	e *model.Entity,
+	fields []model.EntityField,
+	policy RuntimeFieldPolicy,
+	values map[string]any,
+	changedLookups map[string]bool,
+	uid, deptID int64,
+	isSuper bool,
+	guard LookupReadGuard,
+) error {
+	var relations []model.EntityRelation
+	if err := db.Where("entity_id = ? AND type = ?", e.ID, "lookup").Find(&relations).Error; err != nil {
+		return err
+	}
+	fieldByID := make(map[int64]model.EntityField, len(fields))
+	fieldByCode := fieldIndex(fields)
+	for _, field := range fields {
+		fieldByID[field.ID] = field
+	}
+	for _, relation := range relations {
+		if len(relation.WritebackJSON) == 0 {
+			continue
+		}
+		lookupField, exists := fieldByID[relation.FieldID]
+		if !exists || lookupField.Status != model.FieldStatusEnabled {
+			continue
+		}
+		if !changedLookups[lookupField.Field] {
+			continue
+		}
+		raw, selected := values[lookupField.Field]
+		if !selected || isEmpty(raw) {
+			continue
+		}
+		recordID, err := toInt64Safe(raw)
+		if err != nil || recordID <= 0 {
+			continue
+		}
+		target, err := GetEntity(db, relation.TargetEntityID)
+		if err != nil {
+			if errors.Is(err, ErrEntityNotFound) {
+				return fmt.Errorf("%w：读取关联带出目标失败", ErrValidateFailed)
+			}
+			return err
+		}
+		if target.Entity.Status != model.EntityStatusPublished {
+			return fmt.Errorf("%w：%s 的关联目标已停用", ErrValidateFailed, lookupField.Label)
+		}
+		targetFieldByCode := fieldIndex(target.Fields)
+		type writebackCopy struct {
+			targetField string
+			sourceField string
+			overwrite   bool
+			operator    string
+		}
+		copies := make([]writebackCopy, 0, len(relation.WritebackJSON))
+		sourceFields := make(map[string]struct{}, len(relation.WritebackJSON))
+		for targetField, rawMapping := range relation.WritebackJSON {
+			mapping := parseLookupWritebackMapping(rawMapping)
+			if targetField == "" || mapping.source == "" {
+				return fmt.Errorf("%w：关联带出映射缺少目标或来源字段", ErrValidateFailed)
+			}
+			if !lookupWritebackOperatorValid(mapping.operator) {
+				return fmt.Errorf(
+					"%w：关联带出运算符 %s 不受支持",
+					ErrValidateFailed, mapping.operator,
+				)
+			}
+			field, exists := fieldByCode[targetField]
+			if !exists || field.Status != model.FieldStatusEnabled {
+				return fmt.Errorf("%w：关联带出目标字段 %s 已停用", ErrValidateFailed, targetField)
+			}
+			if !policy.CanWrite(field.Field) {
+				return fmt.Errorf("%w：关联带出目标字段 %s 无写权限", ErrNoPermission, targetField)
+			}
+			if !IsLookupRuleSource(field) || !IsRuleWritableField(field) {
+				return fmt.Errorf("%w：关联带出不能写入只读字段 %s", ErrValidateFailed, field.Label)
+			}
+			source, exists := targetFieldByCode[mapping.source]
+			if !exists || source.Status != model.FieldStatusEnabled ||
+				!IsLookupRuleSource(source) {
+				return fmt.Errorf(
+					"%w：关联带出来源字段 %s 不存在、已停用或不是单值业务列",
+					ErrValidateFailed, mapping.source,
+				)
+			}
+			if !writebackFieldTypesCompatible(source, field) {
+				return fmt.Errorf(
+					"%w：关联带出来源字段 %s 与目标字段 %s 类型不兼容",
+					ErrValidateFailed, mapping.source, targetField,
+				)
+			}
+			if mapping.operator != "replace" &&
+				(field.Type != "number" || source.Type != "number") {
+				return fmt.Errorf(
+					"%w：增加或减少关联带出的来源与目标字段都必须是数字",
+					ErrValidateFailed,
+				)
+			}
+			copies = append(copies, writebackCopy{
+				targetField: targetField,
+				sourceField: mapping.source,
+				overwrite:   mapping.overwrite,
+				operator:    mapping.operator,
+			})
+			sourceFields[mapping.source] = struct{}{}
+		}
+		if guard != nil {
+			for sourceField := range sourceFields {
+				if err := guard(target.Entity, recordID, sourceField); err != nil {
+					return err
+				}
+			}
+		}
+		targetRow, err := GetRecord(
+			db, target.Entity, target.Fields, target.Relations,
+			recordID, uid, deptID, isSuper,
+		)
+		if err != nil {
+			if errors.Is(err, ErrNoPermission) ||
+				errors.Is(err, ErrRecordNotFound) {
+				return fmt.Errorf(
+					"%w：%s 的关联记录不存在或当前账号不可读",
+					ErrNoPermission, lookupField.Label,
+				)
+			}
+			return err
+		}
+		for _, copy := range copies {
+			value, readable := targetRow[copy.sourceField]
+			if !readable {
+				return fmt.Errorf(
+					"%w：关联带出来源字段 %s 不可读",
+					ErrNoPermission, copy.sourceField,
+				)
+			}
+			if copy.operator == "replace" {
+				if !copy.overwrite && !isEmpty(values[copy.targetField]) {
+					continue
+				}
+				values[copy.targetField] = value
+				continue
+			}
+			current := values[copy.targetField]
+			left := new(big.Rat)
+			if !isEmpty(current) {
+				parsed, ok := decimal.Parse(current)
+				if !ok {
+					return fmt.Errorf(
+						"%w：关联带出目标字段 %s 的当前值不是数字",
+						ErrValidateFailed, copy.targetField,
+					)
+				}
+				left = parsed
+			}
+			right := new(big.Rat)
+			if !isEmpty(value) {
+				parsed, ok := decimal.Parse(value)
+				if !ok {
+					return fmt.Errorf(
+						"%w：关联带出来源字段 %s 不是数字",
+						ErrValidateFailed, copy.sourceField,
+					)
+				}
+				right = parsed
+			}
+			if copy.operator == "increase" {
+				left.Add(left, right)
+			} else {
+				left.Sub(left, right)
+			}
+			normalized, ok := decimal.Normalize(left)
+			if !ok {
+				return fmt.Errorf(
+					"%w：关联带出数字结果无法规范化",
+					ErrValidateFailed,
+				)
+			}
+			values[copy.targetField] = normalized
+		}
+	}
+	return nil
+}
+
+func lookupWritebackMapping(raw any) (string, bool, bool) {
+	mapping := parseLookupWritebackMapping(raw)
+	return mapping.source, mapping.overwrite, mapping.source != ""
+}
+
+type lookupWritebackOperation struct {
+	source    string
+	overwrite bool
+	operator  string
+}
+
+func parseLookupWritebackMapping(raw any) lookupWritebackOperation {
+	switch typed := raw.(type) {
+	case string:
+		field := strings.TrimSpace(typed)
+		return lookupWritebackOperation{source: field, operator: "replace"}
+	case map[string]any:
+		field := ""
+		for _, key := range []string{"source", "source_field", "field"} {
+			if value, ok := typed[key].(string); ok && strings.TrimSpace(value) != "" {
+				field = strings.TrimSpace(value)
+				break
+			}
+		}
+		overwrite, _ := typed["overwrite"].(bool)
+		operator, _ := typed["operator"].(string)
+		operator = strings.ToLower(strings.TrimSpace(operator))
+		if operator == "" {
+			operator = "replace"
+		}
+		return lookupWritebackOperation{
+			source: field, overwrite: overwrite, operator: operator,
+		}
+	default:
+		return lookupWritebackOperation{}
+	}
+}
+
+func lookupWritebackOperatorValid(operator string) bool {
+	switch operator {
+	case "replace", "increase", "decrease":
+		return true
+	default:
+		return false
+	}
 }
 
 // recordScope 记录级权限：private 仅 owner；dept 本人或本部门；all 不限。
@@ -304,6 +995,17 @@ func recordScope(db *gorm.DB, e *model.Entity, uid, deptID int64, isSuper bool) 
 	default:
 		return db
 	}
+}
+
+func recordScopeForPrincipals(
+	db *gorm.DB, e *model.Entity, principals []RelationPreviewPrincipal,
+) *gorm.DB {
+	for _, principal := range principals {
+		db = recordScope(
+			db, e, principal.UID, principal.DeptID, principal.IsSuper,
+		)
+	}
+	return db
 }
 
 func fieldIndex(fields []model.EntityField) map[string]model.EntityField {
@@ -499,11 +1201,7 @@ func applyFilters(q *gorm.DB, fields []model.EntityField, filters map[string]any
 			if f.Status != model.FieldStatusEnabled {
 				continue
 			}
-			if f.Type == "lookup" {
-				col = f.Field + "_id"
-			} else {
-				col = f.Field
-			}
+			col = textFieldColumn(*f)
 		} else {
 			// 系统列筛选（owner/status 等）
 			col = strings.TrimSpace(key)
@@ -513,16 +1211,23 @@ func applyFilters(q *gorm.DB, fields []model.EntityField, filters map[string]any
 		}
 		if rng, ok := v.(map[string]any); ok {
 			if from, ok := rng["from"]; ok && !isEmpty(from) {
-				q = q.Where(col+" >= ?", from)
+				q = q.Where(col+" >= ?", filterQueryValue(from))
 			}
 			if to, ok := rng["to"]; ok && !isEmpty(to) {
-				q = q.Where(col+" <= ?", to)
+				q = q.Where(col+" <= ?", filterQueryValue(to))
 			}
 			continue
 		}
-		q = q.Where(col+" = ?", v)
+		q = q.Where(col+" = ?", filterQueryValue(v))
 	}
 	return nil
+}
+
+func filterQueryValue(value any) any {
+	if number, ok := value.(json.Number); ok {
+		return number.String()
+	}
+	return value
 }
 
 // isSafeColumn 系统列白名单，防筛选注入。
@@ -535,29 +1240,46 @@ func isSafeColumn(col string) bool {
 	return false
 }
 
-func buildOrder(sort string) string {
+func buildOrder(sort string, fields []model.EntityField) string {
 	if strings.HasPrefix(sort, "-") {
 		name := strings.TrimPrefix(sort, "-")
-		if isSafeOrder(name) {
-			return name + " desc"
+		if column := safeOrderColumn(name, fields); column != "" {
+			return column + " desc"
 		}
 	}
-	if isSafeOrder(sort) {
-		return sort
+	if column := safeOrderColumn(sort, fields); column != "" {
+		return column
 	}
 	return "update_time desc"
 }
 
-func isSafeOrder(name string) bool {
+func safeOrderColumn(name string, fields []model.EntityField) string {
 	for _, c := range append(systemColumns, "id") {
 		if name == c {
-			return true
+			return name
 		}
 	}
-	return false
+	for _, field := range fields {
+		if field.Status != model.FieldStatusEnabled || name != field.Field {
+			continue
+		}
+		switch field.Type {
+		case "lookup":
+			return field.Field + "_id"
+		case "datetimerange":
+			return field.Field + "_start"
+		case "location":
+			return field.Field + "_lng"
+		case "masterDetail":
+			return ""
+		default:
+			return field.Field
+		}
+	}
+	return ""
 }
 
-// normalizeRowForFields 把驱动返回值规整为前端友好结构（按字段类型：数组解析、number 化、location 合并）。
+// normalizeRowForFields 把驱动返回值规整为前端友好结构（数组解析、定点数值文本化、location 合并）。
 func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 	if row == nil {
 		return
@@ -597,8 +1319,8 @@ func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 				row[f.Field] = toStr(raw)
 			}
 		case "number":
-			if n, err := toFloat(raw); err == nil {
-				row[f.Field] = n
+			if number, err := formula.NormalizeNumber(raw); err == nil {
+				row[f.Field] = number
 			}
 		case "switch":
 			row[f.Field] = toBool(raw)
@@ -613,13 +1335,40 @@ func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 }
 
 // resolveLookupTitles 批量解析 lookup 字段的展示标题（batch join 目标实体表）。
-func resolveLookupTitles(db *gorm.DB, fields []model.EntityField, relations []model.EntityRelation, rows []map[string]any) error {
+func resolveLookupTitles(
+	db *gorm.DB,
+	fields []model.EntityField,
+	relations []model.EntityRelation,
+	rows []map[string]any,
+	uid int64,
+	deptID int64,
+	isSuper bool,
+) error {
+	return resolveLookupTitlesForPrincipals(
+		db, fields, relations, rows,
+		[]RelationPreviewPrincipal{{UID: uid, DeptID: deptID, IsSuper: isSuper}},
+	)
+}
+
+func resolveLookupTitlesForPrincipals(
+	db *gorm.DB,
+	fields []model.EntityField,
+	relations []model.EntityRelation,
+	rows []map[string]any,
+	principals []RelationPreviewPrincipal,
+) error {
 	if len(rows) == 0 {
 		return nil
 	}
 	type targetInfo struct {
 		table      string
 		titleField string
+		display    []string
+		filters    map[string]any
+		fields     map[string]model.EntityField
+		readable   bool
+		available  bool
+		entity     model.Entity
 	}
 	targetOfField := make(map[int64]targetInfo) // fieldID → target
 	for _, rel := range relations {
@@ -628,15 +1377,75 @@ func resolveLookupTitles(db *gorm.DB, fields []model.EntityField, relations []mo
 		}
 		var t model.Entity
 		if err := db.First(&t, rel.TargetEntityID).Error; err != nil {
-			continue
+			return fmt.Errorf("读取关联目标实体 %d：%w", rel.TargetEntityID, err)
 		}
-		tf := "title"
-		if t.TitleField != "" && t.TitleField != "title" {
-			if colExists(db, EntityTableName(t.APIName), t.TitleField) {
-				tf = t.TitleField
+		tf := rel.TitleField
+		if tf == "" {
+			tf = t.TitleField
+		}
+		if tf == "" {
+			tf = "title"
+		}
+		available := t.Status == model.EntityStatusPublished
+		for _, principal := range principals {
+			if !available {
+				break
+			}
+			if accessErr := CanAccessEntity(
+				db, &t, principal.UID, principal.IsSuper, "can_view",
+			); accessErr != nil {
+				if !errors.Is(accessErr, ErrNoPermission) {
+					return fmt.Errorf("校验关联目标实体权限：%w", accessErr)
+				}
+				available = false
 			}
 		}
-		targetOfField[rel.FieldID] = targetInfo{table: EntityTableName(t.APIName), titleField: tf}
+		readable := available
+		var display []string
+		var byCode map[string]model.EntityField
+		if readable {
+			var targetFields []model.EntityField
+			if err := db.Where("entity_id = ? AND status = ?", t.ID, model.FieldStatusEnabled).
+				Find(&targetFields).Error; err != nil {
+				return fmt.Errorf("读取关联目标字段策略：%w", err)
+			}
+			byCode = fieldIndex(targetFields)
+			var policies []RuntimeFieldPolicy
+			for _, principal := range principals {
+				targetPolicy, err := LoadRuntimeFieldPolicy(
+					db, &t, targetFields, principal.UID, principal.IsSuper,
+				)
+				if err != nil {
+					return fmt.Errorf("计算关联目标字段策略：%w", err)
+				}
+				policies = append(policies, targetPolicy)
+			}
+			policy := intersectRuntimeFieldPolicies(policies...)
+			visibility := NewFieldVisibility(policy, targetFields)
+			readable = checkLookupTitle(byCode, policy, tf) == nil
+			for code := range rel.FieldFiltersJSON {
+				if !lookupColumn(byCode[code]) || !visibility.CanRead(code) {
+					readable = false
+				}
+			}
+			for _, code := range rel.DisplayFieldsJSON {
+				field, exists := byCode[code]
+				if !exists || code == tf || !visibility.CanRead(code) || !lookupColumn(field) {
+					continue
+				}
+				display = append(display, code)
+			}
+		}
+		targetOfField[rel.FieldID] = targetInfo{
+			table:      EntityTableName(t.APIName),
+			titleField: tf,
+			display:    display,
+			filters:    rel.FieldFiltersJSON,
+			fields:     byCode,
+			readable:   readable,
+			available:  available,
+			entity:     t,
+		}
 	}
 	for _, f := range fields {
 		if f.Type != "lookup" {
@@ -658,39 +1467,56 @@ func resolveLookupTitles(db *gorm.DB, fields []model.EntityField, relations []mo
 		if len(ids) == 0 {
 			continue
 		}
-		var found []map[string]any
-		if err := db.Table(info.table).
-			Select("id, "+info.titleField+" AS title").
-			Where("id IN ? AND is_deleted = 0", ids).
-			Find(&found).Error; err != nil {
+		if !info.available || !info.readable {
+			for _, row := range rows {
+				if id, _ := toInt64Safe(row[f.Field]); id > 0 {
+					row[f.Field+"_title"] = "[受限记录]"
+				}
+			}
 			continue
+		}
+		var found []map[string]any
+		query := recordScopeForPrincipals(db, &info.entity, principals).Table(info.table).
+			Select(append([]string{"id", info.titleField}, info.display...)).
+			Where("id IN ? AND is_deleted = 0 AND status = 1", ids)
+		for code, filter := range info.filters {
+			query = applySimpleFilter(query, info.fields[code], filter)
+		}
+		if err := query.Find(&found).Error; err != nil {
+			return fmt.Errorf("解析关联字段 %s 标题：%w", f.Field, err)
 		}
 		titleMap := make(map[int64]string, len(found))
 		for _, m := range found {
 			id, _ := toInt64Safe(m["id"])
-			titleMap[id] = toStr(m["title"])
+			parts := []string{toStr(m[info.titleField])}
+			for _, code := range info.display {
+				if value := toStr(m[code]); value != "" {
+					parts = append(parts, info.fields[code].Label+"："+value)
+				}
+			}
+			titleMap[id] = strings.Join(parts, " · ")
 		}
 		for _, row := range rows {
 			id, _ := toInt64Safe(row[f.Field])
-			row[f.Field+"_title"] = titleMap[id]
+			if title, ok := titleMap[id]; ok {
+				row[f.Field+"_title"] = title
+			} else if id > 0 {
+				row[f.Field+"_title"] = "[受限记录]"
+			}
 		}
 	}
 	return nil
-}
-
-func colExists(db *gorm.DB, table, col string) bool {
-	var count int64
-	if err := db.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?", table, col).
-		Scan(&count).Error; err != nil {
-		return false
-	}
-	return count > 0
 }
 
 func parseTime(v any) (time.Time, bool) {
 	switch x := v.(type) {
 	case time.Time:
 		return x, true
+	case *time.Time:
+		if x == nil {
+			return time.Time{}, false
+		}
+		return *x, true
 	case string:
 		for _, layout := range []string{
 			time.RFC3339Nano,
@@ -760,15 +1586,15 @@ func validateFieldValue(f *model.EntityField, v any) error {
 			return fieldValidationErrorWithRules(vr, label, message)
 		}
 	case "number":
-		number, err := toFloat(v)
-		if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
+		number, ok := decimal.Parse(v)
+		if !ok {
 			return fieldValidationErrorWithRules(vr, label, "必须是数字")
 		}
-		if min, ok := ruleFloat(vr, "min_value", "min"); ok && number < min {
-			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能小于%s", formatValidationNumber(min)))
+		if min, text, ok := ruleDecimal(vr, "min_value", "min"); ok && number.Cmp(min) < 0 {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能小于%s", text))
 		}
-		if max, ok := ruleFloat(vr, "max_value", "max"); ok && number > max {
-			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能大于%s", formatValidationNumber(max)))
+		if max, text, ok := ruleDecimal(vr, "max_value", "max"); ok && number.Cmp(max) > 0 {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("不能大于%s", text))
 		}
 	case "date":
 		if !isValidDateVariant(v) {
@@ -791,6 +1617,20 @@ func validateFieldValue(f *model.EntityField, v any) error {
 		if err != nil || len(values) != 2 || strings.TrimSpace(values[0]) == "" || strings.TrimSpace(values[1]) == "" {
 			return fieldValidationErrorWithRules(vr, label, "必须是两级选项")
 		}
+	case "select", "radio":
+		if !fieldOptionAllowed(f, scalarTextOrEmpty(v)) {
+			return fieldValidationErrorWithRules(vr, label, "不在可选范围内")
+		}
+	case "checkbox":
+		values, err := toStrSlice(v)
+		if err != nil {
+			return fieldValidationErrorWithRules(vr, label, "选项格式不正确")
+		}
+		for _, value := range values {
+			if !fieldOptionAllowed(f, value) {
+				return fieldValidationErrorWithRules(vr, label, "包含不可选的值")
+			}
+		}
 	}
 
 	if text, ok := scalarText(v); ok {
@@ -805,6 +1645,32 @@ func validateFieldValue(f *model.EntityField, v any) error {
 		}
 	}
 	return nil
+}
+
+// ValidateFieldValue 暴露实体字段值校验，供流程预览和模拟复用同一规则。
+func ValidateFieldValue(field *model.EntityField, value any) error {
+	return validateFieldValue(field, value)
+}
+
+func fieldOptionAllowed(field *model.EntityField, value string) bool {
+	if len(field.OptionsJSON) == 0 {
+		return true
+	}
+	for _, option := range field.OptionsJSON {
+		raw, exists := option["value"]
+		if !exists {
+			raw = option["label"]
+		}
+		if toStr(raw) == value {
+			return true
+		}
+	}
+	return false
+}
+
+func scalarTextOrEmpty(value any) string {
+	text, _ := scalarText(value)
+	return text
 }
 
 func fieldValidationError(label, message string) error {
@@ -828,7 +1694,7 @@ func customValidationTip(rules map[string]any) string {
 
 func scalarText(v any) (string, bool) {
 	switch v.(type) {
-	case string, []byte, bool, int, int64, float32, float64:
+	case string, []byte, bool, int, int64, float32, float64, json.Number:
 		return toStr(v), true
 	default:
 		return "", false
@@ -868,19 +1734,16 @@ func ruleInt(rules map[string]any, keys ...string) (int, bool) {
 	return 0, false
 }
 
-func ruleFloat(rules map[string]any, keys ...string) (float64, bool) {
+func ruleDecimal(rules map[string]any, keys ...string) (*big.Rat, string, bool) {
 	for _, key := range keys {
 		if value, ok := rules[key]; ok {
-			if number, err := toFloat(value); err == nil && !math.IsNaN(number) && !math.IsInf(number, 0) {
-				return number, true
+			if number, parsed := decimal.Parse(value); parsed {
+				text, _ := decimal.Text(value)
+				return number, text, true
 			}
 		}
 	}
-	return 0, false
-}
-
-func formatValidationNumber(value float64) string {
-	return strconv.FormatFloat(value, 'f', -1, 64)
+	return nil, "", false
 }
 
 func invalidTextFormatMessage(rules map[string]any, text string) string {
@@ -1177,11 +2040,15 @@ func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
 	case "switch":
 		out[f.Field] = toBool(v)
 	case "number":
-		n, err := toFloat(v)
+		if v == nil {
+			out[f.Field] = nil
+			break
+		}
+		number, err := formula.NormalizeNumber(v)
 		if err != nil {
 			return nil, fmt.Errorf("%s：%s 必须是数字", f.Label, toStr(v))
 		}
-		out[f.Field] = n
+		out[f.Field] = number
 	case "date":
 		if t, ok := v.(time.Time); ok {
 			out[f.Field] = t.Format("2006-01-02")
@@ -1361,6 +2228,8 @@ func toBool(v any) bool {
 // toFloat 数值化（字符串数值也接受）。
 func toFloat(v any) (float64, error) {
 	switch x := v.(type) {
+	case json.Number:
+		return strconv.ParseFloat(strings.TrimSpace(x.String()), 64)
 	case float64:
 		return x, nil
 	case float32:
@@ -1384,6 +2253,12 @@ func toInt64Safe(v any) (int64, error) {
 		return int64(x), nil
 	case float64:
 		return int64(x), nil
+	case json.Number:
+		value, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("not an int: %v", v)
+		}
+		return value, nil
 	case string:
 		return strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 	default:

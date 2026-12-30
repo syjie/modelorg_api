@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 	"modelorg-api/internal/service/entity"
+	"modelorg-api/internal/service/system"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -34,9 +36,31 @@ func loadInstanceByID(db *gorm.DB, id int64) (*model.FlowInstance, error) {
 	return &inst, nil
 }
 
+func loadInstanceTitleAccess(
+	db *gorm.DB,
+	actor Actor,
+	entityIDs []int64,
+) (map[int64]bool, error) {
+	access := make(map[int64]bool, len(entityIDs))
+	for _, entityID := range entityIDs {
+		if _, exists := access[entityID]; exists {
+			continue
+		}
+		readable, err := entity.CanViewEntityTitle(
+			db, entityID, actor.UID, actor.IsSuper,
+		)
+		if err != nil {
+			return nil, err
+		}
+		access[entityID] = readable
+	}
+	return access, nil
+}
+
 func lockTaskByID(tx *gorm.DB, instanceID, taskID int64) (*model.FlowTask, error) {
 	var task model.FlowTask
-	if err := tx.Clauses(lockForUpdate()).
+	if err := tx.Session(&gorm.Session{NewDB: true}).
+		Clauses(lockForUpdate()).
 		Where("id = ? AND instance_id = ?", taskID, instanceID).
 		Take(&task).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -49,14 +73,60 @@ func lockTaskByID(tx *gorm.DB, instanceID, taskID int64) (*model.FlowTask, error
 
 // CreateInstance 新建流程实例（绑定已有记录或用 data 新建记录；draft 不生成任务）。
 func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInput) (*FlowInstanceDetail, error) {
+	in.RequestID = strings.TrimSpace(in.RequestID)
+	if in.Details.Present && in.RequestID == "" {
+		return nil, fmt.Errorf(
+			"%w：携带 details 时必须提供 request_id",
+			entity.ErrMasterDetailRequest,
+		)
+	}
 	var instanceID int64
+	var masterDetail *entity.MasterDetailSaveResult
 	err := db.Transaction(func(tx *gorm.DB) error {
+		tx = apptime.WithDB(tx, apptime.FromDB(tx))
+		var requestClaim *model.FlowInstanceRequest
+		if in.RequestID != "" {
+			digest, err := flowInstanceRequestDigest(flowID, actor, in)
+			if err != nil {
+				return err
+			}
+			claim, duplicate, err := claimFlowInstanceRequest(
+				tx, flowID, actor, in.RequestID, digest,
+			)
+			if err != nil {
+				return err
+			}
+			if duplicate {
+				saved, err := loadFlowMasterDetailResult(
+					tx, claim.InstanceID, actor.UID, in.RequestID,
+					flowMasterDetailOperationCreate,
+					flowInstanceMasterDetailScope(flowID),
+				)
+				if err != nil {
+					return err
+				}
+				masterDetail = saved
+				instanceID = claim.InstanceID
+				return nil
+			}
+			requestClaim = claim
+		}
+		if err := system.CheckRuntimeFlowAccess(
+			tx,
+			system.Actor{UID: actor.UID, IsSuper: actor.IsSuper},
+			flowID,
+		); err != nil {
+			return err
+		}
 		def, err := lockDefinitionByID(tx, flowID)
 		if err != nil {
 			return err
 		}
 		if def.Status != model.FlowStatusPublished {
 			return ErrDefinitionNotPublished
+		}
+		if err := ensureFlowBaselineTx(tx, def); err != nil {
+			return err
 		}
 		nodes, err := loadFlowNodes(tx, def.ID)
 		if err != nil {
@@ -83,7 +153,13 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 		title := strings.TrimSpace(in.Title)
 
 		if in.RecordID > 0 {
-			row, err := entity.GetRecord(tx, ed.Entity, ed.Fields, ed.Relations,
+			if in.Details.HasChanges() {
+				return fmt.Errorf(
+					"%w：绑定已有记录时不能携带新建明细协议",
+					entity.ErrMasterDetailRequest,
+				)
+			}
+			row, err := entity.GetRecordForAutomation(tx, ed.Entity, ed.Fields,
 				in.RecordID, actor.UID, actor.DeptID, actor.IsSuper)
 			if err != nil {
 				return err
@@ -94,22 +170,72 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 				title = strings.TrimSpace(toStrValue(row["title"]))
 			}
 		} else {
-			newID, err := entity.CreateRecord(tx, ed.Entity, ed.Fields, actor.UID, actor.DeptID, actor.IsSuper, in.Data)
+			var startNode *FlowNodeDTO
+			if def.Type != model.FlowKindNormal {
+				start, err := FindStartNode(runtimeNodes)
+				if err != nil {
+					return err
+				}
+				startNode = &start
+			}
+			if in.Details.HasChanges() {
+				if err := enforceMasterDetailNodePermissions(
+					startNode, ed, in.Details.Values(),
+				); err != nil {
+					return err
+				}
+			}
+			effectiveData, err := evaluateFormRulesForCreate(
+				tx, snap.Form, ed, actor.UID, actor.DeptID, actor.IsSuper, in.Data, startNode,
+			)
 			if err != nil {
 				return err
 			}
+			var newID int64
+			if in.Details.Present || in.RequestID != "" {
+				result, createErr := entity.CreateRecordWithDetailsScoped(
+					tx,
+					ed.Entity,
+					ed.Fields,
+					actor.UID,
+					actor.DeptID,
+					actor.IsSuper,
+					effectiveData,
+					in.Details.Values(),
+					in.RequestID,
+					flowInstanceMasterDetailScope(flowID),
+				)
+				if createErr != nil {
+					return createErr
+				}
+				masterDetail = &result
+				newID = result.ID
+			} else {
+				newID, err = entity.CreateRecord(
+					tx,
+					ed.Entity,
+					ed.Fields,
+					actor.UID,
+					actor.DeptID,
+					actor.IsSuper,
+					effectiveData,
+				)
+				if err != nil {
+					return err
+				}
+			}
 			recordID = newID
 			if title == "" {
-				if v, ok := in.Data["title"]; ok {
+				if v, ok := effectiveData["title"]; ok {
 					title = strings.TrimSpace(toStrValue(v))
 				}
 			}
 			if title == "" && ed.Entity.TitleField != "" && ed.Entity.TitleField != "title" {
-				if v, ok := in.Data[ed.Entity.TitleField]; ok {
+				if v, ok := effectiveData[ed.Entity.TitleField]; ok {
 					title = strings.TrimSpace(toStrValue(v))
 				}
 			}
-			row, err := entity.GetRecord(tx, ed.Entity, ed.Fields, ed.Relations,
+			row, err := entity.GetRecordForAutomation(tx, ed.Entity, ed.Fields,
 				recordID, actor.UID, actor.DeptID, actor.IsSuper)
 			if err != nil {
 				return err
@@ -126,6 +252,7 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 
 		inst := model.FlowInstance{
 			FlowID:          def.ID,
+			FlowVersionID:   *def.PublishedVersionID,
 			EntityID:        def.EntityID,
 			RecordID:        recordID,
 			Title:           title,
@@ -152,12 +279,17 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 			}
 		}
 		instanceID = inst.ID
-		return nil
+		return finishFlowInstanceRequest(tx, requestClaim, inst.ID)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return GetInstanceDetail(db, actor, instanceID)
+	detail, err := GetInstanceDetail(db, actor, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	detail.MasterDetail = masterDetail
+	return detail, nil
 }
 
 // ListInstances 流程实例分页列表（按可见性、scope、状态、流程、关键字过滤）。
@@ -218,6 +350,26 @@ func ListInstances(db *gorm.DB, actor Actor, query InstanceListQuery) (FlowInsta
 		q = q.Where("flow_id = ?", query.FlowID)
 	}
 	if kw := strings.TrimSpace(query.Keyword); kw != "" {
+		var entityIDs []int64
+		if err := q.Session(&gorm.Session{}).
+			Distinct("entity_id").
+			Pluck("entity_id", &entityIDs).Error; err != nil {
+			return FlowInstancePage{}, err
+		}
+		titleAccess, err := loadInstanceTitleAccess(db, actor, entityIDs)
+		if err != nil {
+			return FlowInstancePage{}, err
+		}
+		readableEntityIDs := make([]int64, 0, len(titleAccess))
+		for entityID, readable := range titleAccess {
+			if readable {
+				readableEntityIDs = append(readableEntityIDs, entityID)
+			}
+		}
+		if len(readableEntityIDs) == 0 {
+			return FlowInstancePage{}, entity.ErrNoPermission
+		}
+		q = q.Where("entity_id IN ?", readableEntityIDs)
 		q = q.Where("title ILIKE ?", "%"+kw+"%")
 	}
 	var total int64
@@ -274,9 +426,20 @@ func ListInstances(db *gorm.DB, actor Actor, query InstanceListQuery) (FlowInsta
 	if err != nil {
 		return FlowInstancePage{}, err
 	}
+	entityIDs := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		entityIDs = append(entityIDs, row.EntityID)
+	}
+	titleAccess, err := loadInstanceTitleAccess(db, actor, entityIDs)
+	if err != nil {
+		return FlowInstancePage{}, err
+	}
 
 	for _, r := range rows {
 		dto := flowInstanceDTOFromModel(&r)
+		if !titleAccess[r.EntityID] {
+			dto.Title = ""
+		}
 		dto.FlowName = flowNames[r.FlowID]
 		dto.CurrentNodeName = nodeNames[r.FlowID][r.CurrentNodeKey]
 		dto.ApplicantName = userNames[r.ApplicantUID]
@@ -287,21 +450,27 @@ func ListInstances(db *gorm.DB, actor Actor, query InstanceListQuery) (FlowInsta
 
 func flowInstanceDTOFromModel(inst *model.FlowInstance) FlowInstanceDTO {
 	return FlowInstanceDTO{
-		ID:              inst.ID,
-		FlowID:          inst.FlowID,
-		EntityID:        inst.EntityID,
-		RecordID:        inst.RecordID,
-		Title:           inst.Title,
-		Status:          inst.Status,
-		CurrentNodeKey:  inst.CurrentNodeKey,
-		ApplicantUID:    inst.ApplicantUID,
-		ApplicantDeptID: inst.ApplicantDeptID,
-		Paused:          inst.Paused,
-		PauseReason:     inst.PauseReason,
-		Version:         inst.Version,
-		CreateTime:      inst.CreateTime,
-		UpdateTime:      inst.UpdateTime,
-		FinishTime:      inst.FinishTime,
+		ID:                inst.ID,
+		FlowID:            inst.FlowID,
+		FlowVersionID:     inst.FlowVersionID,
+		EntityID:          inst.EntityID,
+		RecordID:          inst.RecordID,
+		ParentInstanceID:  inst.ParentInstanceID,
+		ParentBranchID:    inst.ParentBranchID,
+		ParentExecutionID: inst.ParentExecutionID,
+		NestingDepth:      inst.NestingDepth,
+		Title:             inst.Title,
+		Status:            inst.Status,
+		CurrentNodeKey:    inst.CurrentNodeKey,
+		ApplicantUID:      inst.ApplicantUID,
+		ApplicantDeptID:   inst.ApplicantDeptID,
+		Paused:            inst.Paused,
+		PauseReason:       inst.PauseReason,
+		PausedAt:          inst.PausedAt,
+		Version:           inst.Version,
+		CreateTime:        inst.CreateTime,
+		UpdateTime:        inst.UpdateTime,
+		FinishTime:        inst.FinishTime,
 	}
 }
 
@@ -315,12 +484,70 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	if err != nil {
 		return nil, err
 	}
+	var branches []model.FlowBranch
+	if err := db.Where("instance_id = ?", id).Order("id asc").Find(&branches).Error; err != nil {
+		return nil, err
+	}
+	if branches == nil {
+		branches = []model.FlowBranch{}
+	}
+	var forkBatches []model.FlowForkBatch
+	if err := db.Where("instance_id = ?", id).Order("id asc").
+		Find(&forkBatches).Error; err != nil {
+		return nil, err
+	}
+	if forkBatches == nil {
+		forkBatches = []model.FlowForkBatch{}
+	}
+	var joinArrivals []model.FlowJoinArrival
+	if err := db.Where("instance_id = ?", id).Order("id asc").
+		Find(&joinArrivals).Error; err != nil {
+		return nil, err
+	}
+	if joinArrivals == nil {
+		joinArrivals = []model.FlowJoinArrival{}
+	}
 	ccs, err := loadCcModels(db, id)
 	if err != nil {
 		return nil, err
 	}
 	if !CanViewInstance(inst, tasks, ccs, actor.UID, actor.IsSuper) {
 		return nil, ErrNoPermission
+	}
+	var nodeExecutions []model.FlowNodeExecution
+	if err := db.Where("instance_id = ?", id).Order("id asc").Find(&nodeExecutions).Error; err != nil {
+		return nil, err
+	}
+	if nodeExecutions == nil {
+		nodeExecutions = []model.FlowNodeExecution{}
+	}
+	for index := range nodeExecutions {
+		execution := &nodeExecutions[index]
+		if execution.TargetEntityID <= 0 {
+			continue
+		}
+		var target model.Entity
+		targetErr := db.First(&target, execution.TargetEntityID).Error
+		if errors.Is(targetErr, gorm.ErrRecordNotFound) {
+			hideNodeExecutionTarget(execution)
+			continue
+		}
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		accessErr := entity.CanAccessRecord(
+			db, &target, execution.TargetRecordID,
+			actor.UID, actor.DeptID, actor.IsSuper,
+		)
+		switch {
+		case accessErr == nil:
+		case errors.Is(accessErr, entity.ErrNoPermission),
+			errors.Is(accessErr, entity.ErrRecordNotFound),
+			errors.Is(accessErr, entity.ErrEntityNotPublished):
+			hideNodeExecutionTarget(execution)
+		default:
+			return nil, accessErr
+		}
 	}
 	flow, err := loadDefinitionByID(db, inst.FlowID)
 	if err != nil {
@@ -334,7 +561,40 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	if err != nil {
 		return nil, err
 	}
+	if err := entity.CanAccessEntity(db, ed.Entity, actor.UID, actor.IsSuper, "can_view"); err != nil {
+		return nil, err
+	}
+	runtimeEntity, err := entity.GetRuntimeEntity(db, inst.EntityID, actor.UID, actor.IsSuper)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := entity.LoadRuntimeFieldPolicyForOperation(
+		db,
+		runtimeEntity.Entity,
+		runtimeEntity.Fields,
+		actor.UID,
+		actor.IsSuper,
+		"can_view",
+	)
+	if err != nil {
+		return nil, err
+	}
+	visibility := entity.NewFieldVisibility(policy, ed.Fields)
+	lookupPolicies, err := runtimeLookupFieldPolicies(
+		db, ed, actor.UID, actor.IsSuper,
+	)
+	if err != nil {
+		return nil, err
+	}
 	formSnapshot, fillSnapshot, flowSnapshot, runtimeNodes := instanceDesignForDetail(inst, flow, ed, nodes)
+	formSnapshot = asMapOrEmpty(runtimeFilteredValueWithVisibility(
+		formSnapshot, visibility, lookupPolicies,
+	))
+	fillSnapshot = asMapOrEmpty(runtimeFilteredValueWithVisibility(
+		fillSnapshot, visibility, lookupPolicies,
+	))
+	flowSnapshot = filterRuntimeFlow(flowSnapshot, visibility, lookupPolicies)
+	runtimeNodes = filterRuntimeNodes(runtimeNodes, visibility, lookupPolicies)
 
 	var record map[string]any
 	if inst.RecordID > 0 {
@@ -382,6 +642,8 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	}
 	taskDTOs := make([]FlowTaskDTO, 0, len(tasks))
 	currentTasks := make([]FlowTaskDTO, 0)
+	activeNodeKeys := make([]string, 0)
+	activeSeen := make(map[string]struct{})
 	for _, t := range tasks {
 		dto := FlowTaskDTO{
 			ID:           t.ID,
@@ -395,6 +657,7 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 			DueTime:      t.DueTime,
 			UrgedCount:   t.UrgedCount,
 			IsCurrent:    t.IsCurrent,
+			BranchID:     t.BranchID,
 			HandleTime:   t.HandleTime,
 			CreateTime:   t.CreateTime,
 			UpdateTime:   t.UpdateTime,
@@ -402,7 +665,32 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 		taskDTOs = append(taskDTOs, dto)
 		if t.IsCurrent && t.Status == model.FlowTaskStatusPending && t.Version == inst.Version {
 			currentTasks = append(currentTasks, dto)
+			if _, exists := activeSeen[t.NodeKey]; !exists {
+				activeSeen[t.NodeKey] = struct{}{}
+				activeNodeKeys = append(activeNodeKeys, t.NodeKey)
+			}
 		}
+	}
+	runningBatchSources := make(map[int64]struct{}, len(forkBatches))
+	for _, batch := range forkBatches {
+		if batch.Status == "running" && batch.SourceBranchID > 0 {
+			runningBatchSources[batch.SourceBranchID] = struct{}{}
+		}
+	}
+	for _, branch := range branches {
+		if branch.Status != model.FlowBranchStatusActive &&
+			branch.Status != model.FlowBranchStatusWaiting {
+			continue
+		}
+		if _, parent := runningBatchSources[branch.ID]; parent {
+			continue
+		}
+		if _, exists := activeSeen[branch.NodeKey]; exists ||
+			branch.NodeKey == "" {
+			continue
+		}
+		activeSeen[branch.NodeKey] = struct{}{}
+		activeNodeKeys = append(activeNodeKeys, branch.NodeKey)
 	}
 	commentDTOs := make([]FlowCommentDTO, 0, len(comments))
 	for _, c := range comments {
@@ -446,6 +734,9 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	}
 
 	instDTO := flowInstanceDTOFromModel(inst)
+	if !entity.EntityTitleReadable(policy, runtimeEntity.Entity, ed.Fields) {
+		instDTO.Title = ""
+	}
 	instDTO.FlowName = flow.Name
 	instDTO.CurrentNodeName = taskNameMap[inst.CurrentNodeKey]
 	instDTO.ApplicantName = userNames[inst.ApplicantUID]
@@ -455,20 +746,39 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	flowDTO.FillJSON = JSONMap(fillSnapshot)
 	flowDTO.FlowJSON = flowSnapshot
 	return &FlowInstanceDetail{
-		Instance:     instDTO,
-		Flow:         flowDTO,
-		Nodes:        runtimeNodes,
-		Entity:       ed.Entity,
-		Fields:       nonNilFields(ed.Fields),
-		Relations:    nonNilRelations(ed.Relations),
-		Record:       record,
-		Tasks:        taskDTOs,
-		Comments:     commentDTOs,
-		Ccs:          ccDTOs,
-		Logs:         logDTOs,
-		CurrentTasks: currentTasks,
-		Permissions:  ComputePermissions(inst, runtimeNodes, tasks, actor.UID, actor.IsSuper),
+		Instance:       instDTO,
+		Flow:           flowDTO,
+		Nodes:          runtimeNodes,
+		Entity:         runtimeEntity.Entity,
+		Fields:         nonNilFields(runtimeEntity.Fields),
+		Relations:      nonNilRelations(runtimeEntity.Relations),
+		Record:         record,
+		Tasks:          taskDTOs,
+		Comments:       commentDTOs,
+		Ccs:            ccDTOs,
+		Logs:           logDTOs,
+		CurrentTasks:   currentTasks,
+		Branches:       branches,
+		ForkBatches:    forkBatches,
+		JoinArrivals:   joinArrivals,
+		ActiveNodeKeys: activeNodeKeys,
+		NodeExecutions: nodeExecutions,
+		Permissions:    ComputePermissions(inst, runtimeNodes, tasks, actor.UID, actor.IsSuper),
 	}, nil
+}
+
+func hideNodeExecutionTarget(execution *model.FlowNodeExecution) {
+	execution.TargetEntityID = 0
+	execution.TargetRecordID = 0
+	if execution.ResultSummary != "" {
+		execution.ResultSummary = "目标记录信息已隐藏"
+	}
+	if execution.ErrorSummary != "" {
+		execution.ErrorSummary = "目标记录错误信息已隐藏"
+	}
+	if execution.ReconciliationNote != "" {
+		execution.ReconciliationNote = "目标记录对账信息已隐藏"
+	}
 }
 
 func loadTaskModels(db *gorm.DB, instanceID int64) ([]model.FlowTask, error) {
@@ -558,6 +868,12 @@ func startFlowTx(
 	content string,
 ) error {
 	record = withFlowSystemFields(record, inst)
+	if hasAdvancedFlowNodes(nodes) {
+		return startAdvancedFlowTx(
+			tx, actor, inst, nodes, record,
+			writebackAction, logAction, content,
+		)
+	}
 	plan, err := PlanFromStart(nodes, record)
 	if err != nil {
 		return err
@@ -565,7 +881,7 @@ func startFlowTx(
 	if err := createCCNodesTx(tx, actor, inst, plan.CCs, record); err != nil {
 		return err
 	}
-	now := time.Now()
+	now := apptime.FromDB(tx)
 	oldStatus := inst.Status
 	oldNode := inst.CurrentNodeKey
 	updates := map[string]any{
@@ -587,7 +903,7 @@ func startFlowTx(
 			fieldChangeOf("finish_time", "", now),
 		)
 	} else if plan.Approval != nil {
-		if _, err := createApprovalTasksTx(tx, actor, inst, plan.Approval, record); err != nil {
+		if _, err := createApprovalTasksTx(tx, actor, inst, plan.Approval, record, 0); err != nil {
 			return err
 		}
 		updates["status"] = model.FlowInstanceStatusRunning
@@ -622,7 +938,7 @@ func startFlowTx(
 }
 
 func updateInstanceTx(tx *gorm.DB, inst *model.FlowInstance, actor Actor, updates map[string]any, changes []fieldChange) error {
-	updates["update_time"] = time.Now()
+	updates["update_time"] = apptime.FromDB(tx)
 	if err := tx.Model(&model.FlowInstance{}).Where("id = ?", inst.ID).Updates(updates).Error; err != nil {
 		return err
 	}
@@ -637,7 +953,7 @@ func completeNormalFlowTx(
 	logAction string,
 	content string,
 ) error {
-	now := time.Now()
+	now := apptime.FromDB(tx)
 	oldStatus := inst.Status
 	oldNode := inst.CurrentNodeKey
 	inst.Status = model.FlowInstanceStatusApproved
@@ -669,7 +985,10 @@ func completeNormalFlowTx(
 			return err
 		}
 	}
-	return appendLogTx(tx, inst.ID, logAction, inst.CurrentNodeKey, actor.UID, content)
+	if err := appendLogTx(tx, inst.ID, logAction, inst.CurrentNodeKey, actor.UID, content); err != nil {
+		return err
+	}
+	return settleParentSubflowForTerminalChildTx(tx, actor, inst)
 }
 
 func createCCNodesTx(
@@ -683,6 +1002,7 @@ func createCCNodesTx(
 		return nil
 	}
 	resolver := dbApproverResolver{db: tx}
+	now := apptime.FromDB(tx)
 	for i := range ccNodes {
 		node := ccNodes[i]
 		if node.ApproverType == "" && len(node.ApproverIDsJSON) == 0 &&
@@ -700,6 +1020,7 @@ func createCCNodesTx(
 				UID:        uid,
 				IsRead:     false,
 				Version:    inst.Version,
+				CreateTime: now,
 			}
 			res := tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "instance_id"}, {Name: "node_key"}, {Name: "uid"}, {Name: "version"}},
@@ -713,7 +1034,7 @@ func createCCNodesTx(
 					return err
 				}
 				if err := notifyFlowMessageTx(tx, actor.UID, uid, model.MessageTypeSystem,
-					"抄送："+inst.Title, fmt.Sprintf("您收到一条新的抄送「%s」：%s", node.Name, inst.Title), inst.ID); err != nil {
+					"抄送待查看", fmt.Sprintf("您收到一条新的抄送「%s」，请在流程中心查看", node.Name), inst.ID); err != nil {
 					return err
 				}
 			}
@@ -728,6 +1049,7 @@ func createApprovalTasksTx(
 	inst *model.FlowInstance,
 	node *FlowNodeDTO,
 	record map[string]any,
+	branchID int64,
 ) ([]model.FlowTask, error) {
 	if node == nil {
 		return nil, ErrFlowNoNextNode
@@ -737,7 +1059,8 @@ func createApprovalTasksTx(
 	if err != nil {
 		return nil, err
 	}
-	due := computeDueTime(node.SettingsJSON, time.Now())
+	now := apptime.FromDB(tx)
+	due := computeDueTime(node.SettingsJSON, now)
 	tasks := make([]model.FlowTask, 0, len(userIDs))
 	for _, uid := range userIDs {
 		tasks = append(tasks, model.FlowTask{
@@ -749,6 +1072,9 @@ func createApprovalTasksTx(
 			IsCurrent:   true,
 			DueTime:     due,
 			Version:     inst.Version,
+			BranchID:    branchID,
+			CreateTime:  now,
+			UpdateTime:  now,
 		})
 	}
 	if len(tasks) > 0 {
@@ -760,7 +1086,7 @@ func createApprovalTasksTx(
 				return nil, err
 			}
 			if err := notifyFlowMessageTx(tx, actor.UID, tasks[i].AssigneeUID, model.MessageTypeTodo,
-				"待办："+inst.Title, fmt.Sprintf("您有新的审批任务「%s」：%s", node.Name, inst.Title), inst.ID); err != nil {
+				"新的审批任务", fmt.Sprintf("您有新的审批任务「%s」，请在流程中心查看", node.Name), inst.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -792,6 +1118,7 @@ func writeInstanceWritebackTx(tx *gorm.DB, inst *model.FlowInstance, action stri
 		Event:      key.Event,
 		Version:    key.Version,
 		Status:     inst.Status,
+		CreateTime: apptime.FromDB(tx),
 	}
 	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "instance_id"}, {Name: "event"}, {Name: "version"}},
@@ -815,7 +1142,7 @@ func advanceAfterApprovalTx(
 	if err := createCCNodesTx(tx, actor, inst, plan.CCs, record); err != nil {
 		return err
 	}
-	now := time.Now()
+	now := apptime.FromDB(tx)
 	if plan.End != nil {
 		oldStatus := inst.Status
 		oldNode := inst.CurrentNodeKey
@@ -840,15 +1167,20 @@ func advanceAfterApprovalTx(
 			return err
 		}
 		if err := notifyFlowMessageTx(tx, actor.UID, inst.ApplicantUID, model.MessageTypeAudit,
-			"审批通过："+inst.Title, "您的申请已全部审批通过", inst.ID); err != nil {
+			"审批通过", "您的申请已全部审批通过", inst.ID); err != nil {
 			return err
 		}
-		return appendLogTx(tx, inst.ID, "finish", inst.CurrentNodeKey, actor.UID, "流程审批通过")
+		if err := appendLogTx(
+			tx, inst.ID, "finish", inst.CurrentNodeKey, actor.UID, "流程审批通过",
+		); err != nil {
+			return err
+		}
+		return settleParentSubflowForTerminalChildTx(tx, actor, inst)
 	}
 	if plan.Approval == nil {
 		return ErrFlowNoNextNode
 	}
-	if _, err := createApprovalTasksTx(tx, actor, inst, plan.Approval, record); err != nil {
+	if _, err := createApprovalTasksTx(tx, actor, inst, plan.Approval, record, 0); err != nil {
 		return err
 	}
 	oldNode := inst.CurrentNodeKey

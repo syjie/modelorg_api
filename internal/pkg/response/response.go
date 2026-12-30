@@ -1,11 +1,20 @@
 package response
 
-import "github.com/gin-gonic/gin"
+import (
+	"time"
+
+	"modelorg-api/internal/pkg/apptime"
+
+	"github.com/gin-gonic/gin"
+)
 
 // 统一响应契约：{code, msg, data}
 // code = 0 成功；非 0 为业务错误码（http 恒为 200，错误语义在 body 中）。
 
 func OK(c *gin.Context, data any) {
+	now := apptime.Now()
+	c.Header("X-Business-Time", now.UTC().Format(time.RFC3339Nano))
+	c.Header("X-Business-Timezone", apptime.Location.String())
 	c.JSON(200, gin.H{"code": 0, "msg": "ok", "data": data})
 }
 
