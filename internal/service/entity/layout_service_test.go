@@ -54,7 +54,7 @@ func TestNormalizeLayoutSchemaRejectsInvalidFields(t *testing.T) {
 		},
 		{
 			name:   "invalid width",
-			fields: []any{map[string]any{"field": "title", "width": "quarter"}},
+			fields: []any{map[string]any{"field": "title", "width": "invalid"}},
 		},
 		{
 			name:   "invalid visible",

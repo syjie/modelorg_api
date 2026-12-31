@@ -298,21 +298,22 @@ type FlowInstancePage struct {
 
 // CreateDefinitionInput 创建流程定义入参。
 type CreateDefinitionInput struct {
-	Name         string              `json:"name"`
-	APIName      string              `json:"api_name"`
-	FormMode     string              `json:"form_mode"`
-	EntityID     int64               `json:"entity_id"`
-	Fields       []entity.FieldInput `json:"fields"`
-	Nodes        []FlowNodeDTO       `json:"nodes"`
-	Icon         string              `json:"icon"`
-	Description  string              `json:"description"`
-	SettingsJSON map[string]any      `json:"settings_json"`
-	GroupID      int64               `json:"group_id"`
-	Type         int                 `json:"type"`
-	BgColor      string              `json:"bg_color"`
-	FormJSON     JSONMap             `json:"form_json"`
-	FillJSON     JSONMap             `json:"fill_json"`
-	FlowJSON     JSONList            `json:"flow_json"`
+	ManagedDesign bool                `json:"managed_design"`
+	Name          string              `json:"name"`
+	APIName       string              `json:"api_name"`
+	FormMode      string              `json:"form_mode"`
+	EntityID      int64               `json:"entity_id"`
+	Fields        []entity.FieldInput `json:"fields"`
+	Nodes         []FlowNodeDTO       `json:"nodes"`
+	Icon          string              `json:"icon"`
+	Description   string              `json:"description"`
+	SettingsJSON  map[string]any      `json:"settings_json"`
+	GroupID       int64               `json:"group_id"`
+	Type          int                 `json:"type"`
+	BgColor       string              `json:"bg_color"`
+	FormJSON      JSONMap             `json:"form_json"`
+	FillJSON      JSONMap             `json:"fill_json"`
+	FlowJSON      JSONList            `json:"flow_json"`
 }
 
 // UpdateDefinitionInput 更新流程定义入参。

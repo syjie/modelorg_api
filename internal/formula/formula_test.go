@@ -415,6 +415,33 @@ func TestTextFunctionsUseCharacters(t *testing.T) {
 	}
 }
 
+func TestRangeFunctions(t *testing.T) {
+	ctx := Context{Location: time.FixedZone("UTC+8", 8*3600), Values: map[string]any{
+		"period": []any{"2026-12-31T22:00:00+08:00", "2027-01-01T02:00:00+08:00"},
+		"days":   []any{"2026-12-30", "2027-01-02"},
+		"empty":  []any{nil, nil},
+	}}
+	for expression, want := range map[string]string{
+		"RANGE_DURATION(period, 'hour')": "4", "RANGE_DURATION(period, 'minute')": "240",
+		"RANGE_DURATION(days, 'day')": "4",
+	} {
+		result, err := EvaluateConfig(Config{Expression: expression, ResultType: "number", Scale: Int(0)}, ctx)
+		if err != nil || result.Value != want {
+			t.Fatalf("%s: %v %v", expression, result, err)
+		}
+	}
+	if got := evaluateString(t, "RANGE_START(period)", ctx); got != "2026-12-31T22:00:00+08:00" {
+		t.Fatal(got)
+	}
+	if got := evaluateString(t, "RANGE_END(period)", ctx); got != "2027-01-01T02:00:00+08:00" {
+		t.Fatal(got)
+	}
+	result, err := EvaluateConfig(Config{Expression: "RANGE_DURATION(empty, 'hour')", ResultType: "number"}, ctx)
+	if err != nil || result.Value != nil {
+		t.Fatalf("empty range: %v %v", result, err)
+	}
+}
+
 func TestDateFunctionsUseConfiguredTimezone(t *testing.T) {
 	location := time.FixedZone("UTC+14", 14*60*60)
 	ctx := Context{

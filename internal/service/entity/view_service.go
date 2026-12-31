@@ -1494,9 +1494,6 @@ func ListEntityViewRecords(
 	if issues := viewConfigIssues(config, detail.Entity, detail.Fields, visibility); len(issues) > 0 {
 		return RecordPage{}, fmt.Errorf("%w：%s", ErrViewUnavailable, strings.Join(issues, "；"))
 	}
-	if keyword != "" && !EntityTitleReadable(policy, detail.Entity, detail.Fields) {
-		return RecordPage{}, ErrNoPermission
-	}
 	if page < 1 {
 		page = 1
 	}
@@ -1507,8 +1504,9 @@ func ListEntityViewRecords(
 	query := recordScope(
 		db, detail.Entity, uid, deptID, isSuper,
 	).Table(table).Where("is_deleted = 0")
-	if keyword != "" {
-		query = query.Where("title ILIKE ?", "%"+keyword+"%")
+	query, err = applyEntityKeyword(db, query, detail.Entity, detail.Fields, policy, keyword)
+	if err != nil {
+		return RecordPage{}, err
 	}
 	query, err = applyEntityViewFilters(query, detail.Fields, config.FilterGroups)
 	if err != nil {

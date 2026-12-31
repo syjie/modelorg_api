@@ -76,6 +76,9 @@ func ValidateEntityDesign(
 	}
 
 	issues := make([]design.Issue, 0)
+	if err := validateEntityName(strings.TrimSpace(e.Name)); err != nil {
+		issues = append(issues, design.Issue{Rule: "entity.name_invalid", Severity: design.SeverityError, Step: "base", EntityID: entityID, Path: "entity.name", Message: err.Error()})
+	}
 	fieldByName := make(map[string]model.EntityField, len(fields))
 	fieldByID := make(map[int64]model.EntityField, len(fields))
 	issues = append(issues, collectPhysicalFieldIssues(entityID, fields)...)
@@ -94,6 +97,21 @@ func ValidateEntityDesign(
 			})
 		}
 		fieldByName[field.Field] = field
+		if field.Status == model.FieldStatusEnabled {
+			if err := validateChoiceDefinition(field); err != nil {
+				issues = append(issues, design.Issue{Rule: "field.choice_invalid", Severity: design.SeverityError, Step: "fields", EntityID: entityID, FieldID: field.ID, Field: field.Field, Message: err.Error()})
+			}
+			if field.Type == "signature" && (field.DefaultSource != "" || IsComputedField(field) || e.TitleField == field.Field) {
+				issues = append(issues, design.Issue{Rule: "field.signature_invalid", Severity: design.SeverityError, Step: "fields", EntityID: entityID, FieldID: field.ID, Field: field.Field, Message: "手写签名须本人确认，不能配置默认值、计算或作为标题"})
+			}
+			component, _ := field.PropsJSON["designer_component"].(string)
+			if (component == "calculate" && !IsComputedFieldByFormula(field)) || (component == "stat" && !IsMasterDetailAggregateField(field)) {
+				issues = append(issues, design.Issue{
+					Rule: "field.computation_missing", Severity: design.SeverityError, Step: "fields", EntityID: entityID,
+					FieldID: field.ID, Field: field.Field, Path: "fields." + field.Field, Message: "请完成计算式或统计来源配置",
+				})
+			}
+		}
 		if strings.TrimSpace(field.Field) == "" || strings.TrimSpace(field.Label) == "" {
 			issues = append(issues, design.Issue{
 				Rule:     "field.metadata_missing",
@@ -108,6 +126,13 @@ func ValidateEntityDesign(
 		}
 	}
 
+	for _, field := range fields {
+		if field.Status == model.FieldStatusEnabled {
+			if err := validateManagedComponentDefinition(field, fieldByName); err != nil {
+				issues = append(issues, design.Issue{Rule: "field.component_invalid", Severity: design.SeverityError, Step: "fields", EntityID: entityID, FieldID: field.ID, Field: field.Field, Message: err.Error()})
+			}
+		}
+	}
 	if e.TitleField != "title" {
 		titleField, exists := fieldByName[e.TitleField]
 		switch {
@@ -151,6 +176,34 @@ func ValidateEntityDesign(
 				Message:    fmt.Sprintf("布局类型 %s 不受支持", layoutsType),
 			})
 			continue
+		}
+		if raw, exists := layout.SchemaJSON["search_fields"]; exists {
+			codes, err := toStrSlice(raw)
+			if err != nil {
+				issues = append(issues, design.Issue{EntityID: entityID, Rule: "layout.search_invalid", Severity: design.SeverityError, Step: "layout", Message: "搜索字段配置无效"})
+			}
+			for _, code := range codes {
+				if code != "title" && !entitySearchable(fieldByName[code]) {
+					issues = append(issues, design.Issue{EntityID: entityID, Rule: "layout.search_invalid", Severity: design.SeverityError, Step: "layout", Field: code, Message: "搜索字段不可用或不是文本类型"})
+				}
+			}
+		}
+		if tree, configured := layout.SchemaJSON["form_layout"]; configured {
+			if err := validateLayoutReferences(tree, fieldByName); err != nil {
+				issues = append(issues, design.Issue{Rule: "layout.reference_invalid", Severity: design.SeverityError, Step: "layout", EntityID: entityID, LayoutType: layoutsType, Message: err.Error()})
+			}
+			allowed := map[string]struct{}{"title": {}}
+			for _, field := range fields {
+				if field.Status == model.FieldStatusEnabled {
+					allowed[field.Field] = struct{}{}
+				}
+			}
+			if _, err := normalizeLayoutSchema(layout.SchemaJSON, allowed); err != nil {
+				issues = append(issues, design.Issue{
+					Rule: "layout.form_tree_invalid", Severity: design.SeverityError, Step: "layout", EntityID: entityID,
+					LayoutType: layoutsType, Path: "layouts." + layoutsType + ".form_layout", Message: err.Error(),
+				})
+			}
 		}
 		seen := make(map[string]struct{})
 		rawFields, fieldsConfigured := layout.SchemaJSON["fields"].([]any)
@@ -273,6 +326,14 @@ func ValidateEntityDesign(
 					})
 				}
 			}
+			for _, lookup := range fields {
+				if lookup.ID != relation.FieldID {
+					continue
+				}
+				for _, code := range lookupReferenceCodes(lookup) {
+					checkColumn(code, "reference_fields")
+				}
+			}
 			if code, _ := relation.SortJSON["field"].(string); code != "" {
 				checkColumn(code, "sort_json.field")
 			}
@@ -382,6 +443,28 @@ func ValidateEntityDesign(
 		roleACL[acl.RoleID] = acl
 	}
 	if e.FieldAclEnabled {
+		for _, acl := range acls {
+			if !acl.CanCreate {
+				continue
+			}
+			for _, field := range fields {
+				if field.Status != model.FieldStatusEnabled || field.IsSystem || field.PropsJSON["designer_component"] == nil || !designRequired(field) ||
+					field.Type == "serial" || IsComputedField(field) || field.DefaultSource != "" {
+					continue
+				}
+				writable := false
+				for _, permission := range fieldPermissions {
+					if permission.RoleID == acl.RoleID && permission.FieldID == field.ID && permission.Access == FieldAccessEdit {
+						writable = true
+						break
+					}
+				}
+				if !writable {
+					issues = append(issues, design.Issue{Rule: "permission.required_without_input", Severity: design.SeverityError, Step: "permissions", EntityID: entityID,
+						FieldID: field.ID, Field: field.Field, Path: fmt.Sprintf("field_permissions.%d.%d", acl.RoleID, field.ID), Message: fmt.Sprintf("角色 %d 无法填写必填字段 %s", acl.RoleID, field.Label)})
+				}
+			}
+		}
 		permissionSeen := make(map[string]struct{}, len(fieldPermissions))
 		for _, permission := range fieldPermissions {
 			key := fmt.Sprintf("%d:%d", permission.RoleID, permission.FieldID)

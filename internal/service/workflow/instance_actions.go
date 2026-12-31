@@ -74,7 +74,7 @@ func requireActionableTask(inst *model.FlowInstance, task *model.FlowTask, actor
 }
 
 // SubmitInstance 提交草稿实例。
-func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64) (*FlowInstanceDetail, error) {
+func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64, signatures ...map[string]any) (*FlowInstanceDetail, error) {
 	err := db.Transaction(func(tx *gorm.DB) error {
 		tx = apptime.WithDB(tx, apptime.FromDB(tx))
 		inst, err := lockInstanceByID(tx, instanceID)
@@ -108,9 +108,43 @@ func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64) (*FlowInstanceDe
 		if !fillScopeAllows(fillCfg, actor.UID, actor.DeptID) {
 			return ErrFillScopeDenied
 		}
+		if ed.Entity.PublishedVersionID != nil {
+			var patch map[string]any
+			if len(signatures) > 0 {
+				patch = signatures[0]
+			}
+			if def.Type != model.FlowKindNormal && len(patch) != 0 {
+				start, err := FindStartNode(nodes)
+				if err != nil {
+					return err
+				}
+				permissions := nodeFieldPermissionMap(start)
+				for field := range patch {
+					if len(permissions) > 0 && permissions[field] != "E" {
+						return entity.ErrNoPermission
+					}
+				}
+			}
+			if err := entity.FinalizeDraftSignatures(tx, ed.Entity, ed.Fields, inst.RecordID, actor.UID, actor.DeptID, actor.IsSuper, patch); err != nil {
+				return err
+			}
+			if err := entity.FinalizeDeferredSerials(tx, ed, inst.RecordID, actor.UID, actor.DeptID, actor.IsSuper); err != nil {
+				return err
+			}
+		}
 		record, err := loadRecordForAction(tx, ed, inst, actor)
 		if err != nil {
 			return err
+		}
+		if ed.Entity.PublishedVersionID != nil && ed.Entity.TitleField != "title" {
+			for _, field := range ed.Fields {
+				if field.Field == ed.Entity.TitleField && field.Type == "serial" && record[field.Field] != nil {
+					if err := tx.Model(inst).Update("title", toStrValue(record[field.Field])).Error; err != nil {
+						return err
+					}
+					inst.Title = toStrValue(record[field.Field])
+				}
+			}
 		}
 		if def.Type == model.FlowKindNormal {
 			return completeNormalFlowTx(tx, actor, inst, "submit", "submit", "")

@@ -91,7 +91,7 @@ func formulaFieldTypesForValidation(
 ) map[string]string {
 	types := make(map[string]string, len(fields))
 	for _, field := range fields {
-		if !includeDisabled && field.Status != model.FieldStatusEnabled {
+		if field.Type == "signature" || !includeDisabled && field.Status != model.FieldStatusEnabled {
 			continue
 		}
 		types[field.Field] = FormulaValueType(field)
@@ -658,6 +658,18 @@ func EvaluateEntityValuesWithLookupGuard(
 		}
 	}
 	current := cloneMap(values)
+	for _, field := range detail.Fields {
+		if value, exists := current[field.Field]; exists && managedTemporal(field) {
+			normalized, err := normalizeManagedTemporal(field, value)
+			if err != nil {
+				return nil, err
+			}
+			current[field.Field] = normalized
+		}
+		if text, ok := current[field.Field].(string); ok {
+			current[field.Field] = normalizeComponentText(&field, text)
+		}
+	}
 	pendingChanges := make(map[string]bool, len(changedFields))
 	submittedChanges := make(map[string]bool, len(changedFields))
 	if changedFields == nil {
@@ -687,7 +699,11 @@ func EvaluateEntityValuesWithLookupGuard(
 		}
 	}
 	for pass := 0; pass < 4; pass++ {
-		if detail.sampleContext == nil || detail.sampleContext.hasLookup {
+		if detail.sampleContext != nil && detail.sampleContext.hasLookup {
+			if err := applyLookupWritebackForRelations(tx, detail.Relations, detail.Fields, policy, current, pendingChanges, uid, deptID, isSuper, guard); err != nil {
+				return nil, err
+			}
+		} else if detail.sampleContext == nil {
 			if err := applyLookupWriteback(
 				tx, detail.Entity, detail.Fields, policy, current, pendingChanges,
 				uid, deptID, isSuper, guard,
@@ -729,6 +745,9 @@ func EvaluateEntityValuesWithLookupGuard(
 			}
 		}
 		if sameJSONValue(current, next) {
+			if err := validateTemporalBounds(detail.Fields, next, now); err != nil {
+				return nil, err
+			}
 			return next, nil
 		}
 		pendingChanges = make(map[string]bool)
@@ -855,7 +874,7 @@ func rejectComputedFieldPatch(fields []model.EntityField, patch map[string]any) 
 		if IsComputedField(field) {
 			return fmt.Errorf("%w：%s", ErrComputedFieldReadonly, field.Label)
 		}
-		if !IsRuleWritableField(field) {
+		if field.Type != "signature" && !IsRuleWritableField(field) {
 			return fmt.Errorf("%w：%s", ErrValidateFailed, field.Label)
 		}
 	}
@@ -868,6 +887,9 @@ func validateFieldFormulaCandidate(
 	candidate model.EntityField,
 	candidateRelation *model.EntityRelation,
 ) error {
+	if applyingCompleteDesign(db, entityID) {
+		return nil
+	}
 	detail, err := GetEntity(db, entityID)
 	if err != nil {
 		return err

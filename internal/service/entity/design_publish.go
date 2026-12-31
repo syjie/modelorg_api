@@ -38,7 +38,15 @@ func PublishWithOwner(db *gorm.DB, id, uid, revision int64, fingerprint string, 
 		if !plan.Allowed || len(plan.Changes) == 0 {
 			return ErrEntityDesignInvalid
 		}
-		if err := applyDesignSnapshot(publishingDesign(tx, id), uid, next); err != nil {
+		for _, child := range plan.OwnedSubtables {
+			if len(child.Plan.Changes) == 0 {
+				continue
+			}
+			if _, err := PublishDesignDraft(managingOwnedDesign(tx, id), child.EntityID, uid, child.Plan.Revision, child.Plan.Fingerprint); err != nil {
+				return err
+			}
+		}
+		if err := applyDesignSnapshot(applyingDesignSnapshot(tx, id), uid, next); err != nil {
 			return err
 		}
 		validation, err := ValidateEntityDesign(tx, id, nil)
@@ -52,6 +60,7 @@ func PublishWithOwner(db *gorm.DB, id, uid, revision int64, fingerprint string, 
 		if err != nil {
 			return err
 		}
+		live.Entity.Status = model.EntityStatusPublished
 		live.Entity.Version = current.Version + 1
 		live.Edits = publishedDesignEdits(next, live)
 		live.Entity.PublishedVersionID = nil
@@ -66,8 +75,14 @@ func PublishWithOwner(db *gorm.DB, id, uid, revision int64, fingerprint string, 
 		if err := tx.Create(&version).Error; err != nil {
 			return err
 		}
-		update := tx.Model(&model.Entity{}).Where("id = ? AND published_version_id = ?", id, plan.BaseVersionID).Updates(map[string]any{
-			"version": version.VersionNo, "published_version_id": version.ID, "update_uid": uid,
+		entityUpdate := tx.Model(&model.Entity{}).Where("id = ?", id)
+		if plan.BaseVersionID == 0 {
+			entityUpdate = entityUpdate.Where("published_version_id IS NULL AND status = ?", model.EntityStatusDraft)
+		} else {
+			entityUpdate = entityUpdate.Where("published_version_id = ?", plan.BaseVersionID)
+		}
+		update := entityUpdate.Updates(map[string]any{
+			"status": model.EntityStatusPublished, "version": version.VersionNo, "published_version_id": version.ID, "update_uid": uid,
 		})
 		if update.Error != nil {
 			return update.Error
@@ -87,6 +102,14 @@ func PublishWithOwner(db *gorm.DB, id, uid, revision int64, fingerprint string, 
 			if err := publishOwner(tx); err != nil {
 				return err
 			}
+		}
+		if plan.BaseVersionID == 0 {
+			if err := audit.Record(tx, current.TableName(), id, model.LogEventUpdate, "status", "0", "1", uid); err != nil {
+				return err
+			}
+		}
+		if err := audit.Record(tx, current.TableName(), id, model.LogEventUpdate, "version", fmt.Sprint(current.Version), fmt.Sprint(version.VersionNo), uid); err != nil {
+			return err
 		}
 		return audit.Record(tx, current.TableName(), id, model.LogEventUpdate, "published_version_id", fmt.Sprint(plan.BaseVersionID), fmt.Sprint(version.ID), uid)
 	})
@@ -218,6 +241,9 @@ func applyDesignSnapshot(tx *gorm.DB, uid int64, next *DesignSnapshot) error {
 			return err
 		}
 		updated.DesignRevision = result.DesignRevision
+	}
+	if err := applyPreparedUniqueRules(tx, uid, live, next); err != nil {
+		return err
 	}
 	for _, field := range next.Fields {
 		if field.ID > 0 && field.Status == 0 && existing[field.Field].Status == 1 {

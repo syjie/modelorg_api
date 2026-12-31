@@ -392,6 +392,14 @@ func inferExpressionType(
 			return "date"
 		case "NOW":
 			return "string"
+		case "RANGE_START", "RANGE_END", "RANGE_DURATION":
+			if len(argumentTypes) > 0 && argumentTypes[0] != "string" && argumentTypes[0] != "unknown" {
+				*issues = append(*issues, issueAtType(typed.arguments[0], name+" 需要日期时间范围字段"))
+			}
+			if name == "RANGE_DURATION" {
+				return "number"
+			}
+			return "datetime"
 		case "DATEDIFF":
 			validateDateArgument(typed, 0, fieldTypes, issues)
 			validateDateArgument(typed, 1, fieldTypes, issues)
@@ -990,6 +998,51 @@ func callFunction(name string, values []any, ctx evalContext) (any, error) {
 		return FormatDate(ctx.now, ctx.location), nil
 	case "NOW":
 		return FormatDateTime(ctx.now, ctx.location), nil
+	case "RANGE_START", "RANGE_END", "RANGE_DURATION":
+		if values[0] == nil {
+			return nil, nil
+		}
+		items, ok := aggregateValues(values[0])
+		if !ok || len(items) != 2 {
+			return nil, &Error{Code: "formula.type_invalid", Message: name + " 需要日期时间范围字段"}
+		}
+		if items[0] == nil && items[1] == nil {
+			return nil, nil
+		}
+		start, err := parseDate(items[0], ctx.location)
+		if err != nil {
+			return nil, err
+		}
+		end, err := parseDate(items[1], ctx.location)
+		if err != nil {
+			return nil, err
+		}
+		if end.Before(start) {
+			return nil, &Error{Code: "formula.argument_invalid", Message: "范围结束早于开始"}
+		}
+		if name == "RANGE_START" {
+			return FormatDateTime(start, ctx.location), nil
+		}
+		if name == "RANGE_END" {
+			return FormatDateTime(end, ctx.location), nil
+		}
+		switch strings.ToLower(fmt.Sprint(values[1])) {
+		case "day":
+			start, end = start.In(ctx.location), end.In(ctx.location)
+			first := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+			last := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.UTC)
+			return new(big.Rat).SetInt64((last.Unix()-first.Unix())/86400 + 1), nil
+		case "hour", "minute":
+			seconds := new(big.Rat).SetFrac(big.NewInt(int64(end.Nanosecond()-start.Nanosecond())), big.NewInt(1_000_000_000))
+			seconds.Add(seconds, new(big.Rat).SetInt64(end.Unix()-start.Unix()))
+			unit := int64(3600)
+			if strings.EqualFold(fmt.Sprint(values[1]), "minute") {
+				unit = 60
+			}
+			return boundedRat(seconds.Quo(seconds, new(big.Rat).SetInt64(unit)))
+		default:
+			return nil, &Error{Code: "formula.argument_invalid", Message: "RANGE_DURATION 单位只支持 day/hour/minute"}
+		}
 	case "DATEDIFF":
 		left, err := parseDate(values[0], ctx.location)
 		if err != nil {
@@ -1361,9 +1414,9 @@ func validateFunctionCall(name string, argumentCount int) error {
 		minimum, maximum = 3, 3
 	case "AND", "OR", "SUM", "AVG", "MAX", "MIN", "COUNT", "CONCAT":
 		minimum, maximum = 1, 100
-	case "NOT", "ABS", "ISEMPTY", "LEN", "TRIM":
+	case "NOT", "ABS", "ISEMPTY", "LEN", "TRIM", "RANGE_START", "RANGE_END":
 		minimum, maximum = 1, 1
-	case "ROUND", "LEFT", "RIGHT":
+	case "ROUND", "LEFT", "RIGHT", "RANGE_DURATION":
 		minimum, maximum = 2, 2
 	case "TODAY", "NOW":
 		minimum, maximum = 0, 0

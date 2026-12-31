@@ -1,6 +1,10 @@
 package entity
 
 import (
+	"fmt"
+	"gorm.io/gorm"
+	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
 	"testing"
 	"time"
 )
@@ -31,5 +35,29 @@ func TestSerialNumberSettingsAndFormatting(t *testing.T) {
 	}
 	if got := formatSerialSeq(12345, 4, true); got != "12345" {
 		t.Fatalf("overflow serial = %q, want 12345", got)
+	}
+}
+
+func TestSerialWithoutDateContinuesAcrossYears(t *testing.T) {
+	transaction := isolatedEntityTransactions(t)
+	if err := transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&model.EntitySerial{EntityID: 1, Field: "number", Year: 2025, Seq: 7}).Error; err != nil {
+			return err
+		}
+		props := map[string]any{"date_format": "", "digits": 4}
+		first, err := NextSerial(apptime.WithDB(tx, time.Date(2026, 12, 31, 23, 0, 0, 0, apptime.Location)), 1, "number", props)
+		if err != nil {
+			return err
+		}
+		second, err := NextSerial(apptime.WithDB(tx, time.Date(2027, 1, 1, 1, 0, 0, 0, apptime.Location)), 1, "number", props)
+		if err != nil {
+			return err
+		}
+		if first != "0008" || second != "0009" {
+			return fmt.Errorf("serial continuity: %s, %s", first, second)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

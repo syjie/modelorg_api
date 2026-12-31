@@ -125,6 +125,9 @@ func resolveFormFieldType(rule map[string]any) formFieldTypeInfo {
 	case "attachment", "upload", "file":
 		return formFieldTypeInfo{designType: "attachment", entityType: "attachment", dataField: true}
 	case "signature":
+		if props["signature_mode"] == "handwritten" {
+			return formFieldTypeInfo{designType: "signature", entityType: "signature", dataField: true}
+		}
 		return formFieldTypeInfo{designType: "signature", entityType: "attachment", dataField: true}
 	case "electronicSignature", "electronic_signature":
 		return formFieldTypeInfo{designType: "electronicSignature", entityType: "attachment", dataField: true}
@@ -969,17 +972,31 @@ func formJSONFromEntity(ed *entity.EntityDetail) map[string]any {
 		}
 		rules = append(rules, rule)
 	}
-	return map[string]any{
+	result := map[string]any{
 		"rule":    rules,
 		"options": map[string]any{"form": map[string]any{"labelWidth": 120, "labelPosition": "left"}},
 	}
+	for _, layout := range ed.Layouts {
+		if layout.LayoutType != "new" || !layout.IsDefault || layout.SchemaJSON["form_layout"] == nil {
+			continue
+		}
+		raw, ok := asMap(cloneJSONValue(layout.SchemaJSON["form_layout"]))
+		if !ok {
+			continue
+		}
+		// The workflow start screen already renders the system title separately.
+		raw["nodes"] = withoutFlowSystemTitle(raw["nodes"])
+		result["designer"] = map[string]any{"schemaVersion": 1, "layout": raw}
+		break
+	}
+	return result
 }
 
 func formTypeForEntityField(field model.EntityField) (ruleType, formType string) {
 	entityType := field.Type
 	designType := firstString(field.PropsJSON, "formFieldType")
 	if designType != "" {
-		info := resolveFormFieldType(map[string]any{"type": designType})
+		info := resolveFormFieldType(map[string]any{"type": designType, "props": map[string]any(field.PropsJSON)})
 		if info.dataField && info.entityType == entityType {
 			formType = info.designType
 			switch formType {
@@ -1090,4 +1107,30 @@ func sortedSpecsBySort(specs []FormFieldSpec) []FormFieldSpec {
 	out := append([]FormFieldSpec{}, specs...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Sort < out[j].Sort })
 	return out
+}
+
+func withoutFlowSystemTitle(raw any) []any {
+	nodes, _ := asSlice(raw)
+	result := make([]any, 0, len(nodes))
+	for _, item := range nodes {
+		node, ok := asMap(item)
+		if !ok {
+			continue
+		}
+		if node["type"] == "field" && node["field"] == "title" {
+			continue
+		}
+		if children, ok := node["children"]; ok {
+			node["children"] = withoutFlowSystemTitle(children)
+		}
+		if sections, ok := asSlice(node["sections"]); ok {
+			for _, item := range sections {
+				if section, ok := asMap(item); ok {
+					section["children"] = withoutFlowSystemTitle(section["children"])
+				}
+			}
+		}
+		result = append(result, node)
+	}
+	return result
 }

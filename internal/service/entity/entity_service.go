@@ -63,6 +63,9 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 	if err := IsValidAPIName(in.APIName); err != nil {
 		return nil, err
 	}
+	if len(EntityTableName(in.APIName)) > 63 {
+		return nil, errors.New("API Name 最多 53 个字符")
+	}
 	if err := validateACLUIDs(in.AclUIDJSON); err != nil {
 		return nil, err
 	}
@@ -96,6 +99,15 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 		UpdateUID:  uid,
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockEntityAPIName(tx, e.APIName); err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Entity{}).Where("api_name = ?", e.APIName).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 || tx.Migrator().HasTable(EntityTableName(e.APIName)) {
+			return ErrAPINameExists
+		}
 		if err := tx.Create(e).Error; err != nil {
 			return err
 		}
@@ -105,7 +117,13 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 			{EntityID: e.ID, LayoutType: "detail", Name: "默认详情布局", IsDefault: true, CreateUID: uid, UpdateUID: uid},
 			{EntityID: e.ID, LayoutType: "list", Name: "默认列表布局", IsDefault: true, CreateUID: uid, UpdateUID: uid},
 		}
-		return tx.Create(&layouts).Error
+		if err := tx.Create(&layouts).Error; err != nil {
+			return err
+		}
+		if err := audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "name", "", e.Name, uid); err != nil {
+			return err
+		}
+		return audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "api_name", "", e.APIName, uid)
 	})
 	if err != nil {
 		return nil, err
@@ -218,9 +236,10 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 // EntityListItem 实体列表行（含字段数）。
 type EntityListItem struct {
 	model.Entity
-	FieldCount  int64  `json:"field_count"`
-	CreatorName string `json:"creator_name"`
-	UpdaterName string `json:"updater_name"`
+	FieldCount            int64  `json:"field_count"`
+	HasUnpublishedChanges bool   `json:"has_unpublished_changes"`
+	CreatorName           string `json:"creator_name"`
+	UpdaterName           string `json:"updater_name"`
 }
 
 // EntityPage 实体分页结果。
@@ -237,7 +256,7 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
-	query := db.Table("ya_entity").Where("is_system = false")
+	query := db.Table("ya_entity").Where("is_system = false AND owner_entity_id IS NULL")
 	if keyword != "" {
 		kw := "%" + keyword + "%"
 		query = query.Where("(name LIKE ? OR api_name LIKE ? OR remark LIKE ?)", kw, kw, kw)
@@ -264,6 +283,36 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 		Scan(&result.List)
 	if rows.Error != nil {
 		return result, rows.Error
+	}
+	if len(result.List) > 0 {
+		ids := make([]int64, 0, len(result.List))
+		for _, item := range result.List {
+			ids = append(ids, item.ID)
+		}
+		var drafts []model.EntityDesignDraft
+		if err := db.Select("entity_id", "source", "update_uid", "update_time", "design_json").Where("entity_id IN ? AND source <> ?", ids, "online").Find(&drafts).Error; err != nil {
+			return result, err
+		}
+		pending := make(map[int64]model.EntityDesignDraft, len(drafts))
+		for _, draft := range drafts {
+			pending[draft.EntityID] = draft
+		}
+		for i := range result.List {
+			item := &result.List[i]
+			if draft, ok := pending[item.ID]; ok {
+				item.HasUnpublishedChanges = item.Status != model.EntityStatusDraft
+				item.UpdateUID, item.UpdateTime = draft.UpdateUID, draft.UpdateTime
+				if item.Status == model.EntityStatusDraft {
+					snapshot, err := decodeDesignSnapshot(draft.DesignJSON)
+					if err != nil {
+						return result, err
+					}
+					if strings.TrimSpace(snapshot.Entity.Name) != "" {
+						item.Name = snapshot.Entity.Name
+					}
+				}
+			}
+		}
 	}
 	if err := fillEntityUserNames(db, result.List); err != nil {
 		return result, err
@@ -332,6 +381,9 @@ type EntityDetail struct {
 
 // GetEntity 实体详情。
 func GetEntity(db *gorm.DB, entityID int64) (*EntityDetail, error) {
+	if candidate := designOverride(db, entityID); candidate != nil {
+		return &candidate.EntityDetail, nil
+	}
 	var e model.Entity
 	if err := db.First(&e, entityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -379,7 +431,7 @@ func GetEntity(db *gorm.DB, entityID int64) (*EntityDetail, error) {
 // OfflineEntity 下架实体（只改状态，表和列保留）。
 func OfflineEntity(db *gorm.DB, uid, entityID int64) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := lockLiveDesignWrite(tx, entityID); err != nil {
+		if err := LockEntityDesign(tx, entityID); err != nil {
 			return err
 		}
 		var e model.Entity
@@ -389,17 +441,18 @@ func OfflineEntity(db *gorm.DB, uid, entityID int64) error {
 			}
 			return err
 		}
-		if e.Status != model.EntityStatusPublished {
-			return errors.New("仅已发布实体可下架")
+		if e.Status != model.EntityStatusPublished || e.OwnerEntityID != nil {
+			return errors.New("仅已发布的独立实体可下架")
 		}
 		if err := ensureEntityOfflineAllowed(tx, entityID); err != nil {
 			return err
 		}
-		return tx.Model(&e).Updates(map[string]any{
-			"status":      model.EntityStatusOffline,
-			"update_uid":  uid,
-			"update_time": time.Now(),
-		}).Error
+		if err := tx.Model(&e).Updates(map[string]any{
+			"status": model.EntityStatusOffline, "update_uid": uid, "update_time": time.Now(),
+		}).Error; err != nil {
+			return err
+		}
+		return audit.Record(tx, e.TableName(), entityID, model.LogEventUpdate, "status", "1", "2", uid)
 	})
 }
 

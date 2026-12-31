@@ -18,7 +18,7 @@ var FieldTypes = []string{
 	"input", "textarea", "richtext", "number", "date", "datetime", "time",
 	"datetimerange", "select", "radio", "switch", "checkbox", "cascader",
 	"member", "department", "region", "location", "serial",
-	"dataSource", "attachment", "lookup", "masterDetail",
+	"dataSource", "attachment", "signature", "lookup", "masterDetail",
 }
 
 // 系统标准列：每张实体表统一携带，不允许业务字段占用。
@@ -146,6 +146,8 @@ func ColumnSpecs(f *model.EntityField) ([]Column, error) {
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" varchar(64) NOT NULL DEFAULT ''`, f.Field)}}, nil
 	case "attachment":
 		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" bigint[]`, f.Field)}}, nil
+	case "signature":
+		return []Column{{Name: f.Field, DDL: fmt.Sprintf(`"%s" bigint`, f.Field)}}, nil
 	case "lookup":
 		return []Column{{Name: f.Field + "_id", DDL: fmt.Sprintf(`"%s" bigint NOT NULL DEFAULT 0`, f.Field+"_id"), Index: true}}, nil
 	case "masterDetail":
@@ -300,11 +302,11 @@ func ComputeDefaultAt(f *model.EntityField, uid, deptID int64, now time.Time) an
 	case DefaultSourceDept, DefaultSourceFillerDept:
 		return defaultIDValue(f, deptID)
 	case DefaultSourceDate:
-		return now.In(apptime.Location).Format("2006-01-02")
+		return temporalDateAnchor(*f, now.In(apptime.Location))
 	case DefaultSourceDatePrev:
-		return now.In(apptime.Location).AddDate(0, 0, -1).Format("2006-01-02")
+		return temporalDateAnchor(*f, now.In(apptime.Location).AddDate(0, 0, -1))
 	case DefaultSourceDateNext:
-		return now.In(apptime.Location).AddDate(0, 0, 1).Format("2006-01-02")
+		return temporalDateAnchor(*f, now.In(apptime.Location).AddDate(0, 0, 1))
 	case DefaultSourceTime:
 		return now.In(apptime.Location).Format("15:04:05")
 	case DefaultSourceDatetime:

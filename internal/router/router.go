@@ -24,6 +24,7 @@ func New(cfg *config.Config, db, ddlDB *gorm.DB) *gin.Engine {
 	{
 		authed.GET("/auth/me", handler.Me(db))
 		authed.POST("/auth/change-password", handler.ChangePassword(db))
+		handler.RegisterSignatureRoutes(authed, db)
 		authed.GET("/dashboard/summary", handler.DashboardSummary(db))
 
 		// 应用端：菜单树、选项与运行能力

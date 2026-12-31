@@ -160,6 +160,9 @@ func CreateRecordWithDetailsScoped(
 	requestID string,
 	scope MasterDetailWriteScope,
 ) (MasterDetailSaveResult, error) {
+	if e.OwnerEntityID != nil {
+		return MasterDetailSaveResult{}, ErrMasterDetailOwnership
+	}
 	scope = scope.normalized()
 	requestID = strings.TrimSpace(requestID)
 	if !masterDetailProtocolRequested(changes, requestID) {
@@ -398,6 +401,10 @@ func finalizeMasterDetailParentCreate(
 	tx = apptime.WithDB(tx, apptime.FromDB(tx))
 	now := apptime.FromDB(tx)
 	prepared := prepareCreateValues(fields, data, uid, deptID, now)
+	signatures, err := prepareSignatureInputs(tx, fields, prepared, nil, uid)
+	if err != nil {
+		return err
+	}
 	prepared["id"] = recordID
 	detail := &EntityDetail{Entity: e, Fields: fields}
 	values, err := EvaluateEntityValues(
@@ -411,6 +418,15 @@ func finalizeMasterDetailParentCreate(
 	); err != nil {
 		return err
 	}
+	if err := validateOrganizationValues(tx, fields, values, nil, deptID); err != nil {
+		return err
+	}
+	if err := bindDesignerAttachments(tx, e, fields, recordID, uid, values, nil); err != nil {
+		return err
+	}
+	if err := resolveSignatureWrites(tx, e, recordID, uid, values, signatures); err != nil {
+		return err
+	}
 	table := EntityTableName(e.APIName)
 	columns := make(map[string]any, len(fields))
 	for index := range fields {
@@ -419,13 +435,22 @@ func finalizeMasterDetailParentCreate(
 			field.Type == "masterDetail" {
 			continue
 		}
+		if field.Type == "signature" && deferSerials(tx) {
+			continue
+		}
 		value := values[field.Field]
 		if field.Type == "serial" {
+			if deferSerials(tx) {
+				continue
+			}
 			seq, err := NextSerial(tx, e.ID, field.Field, field.PropsJSON)
 			if err != nil {
 				return err
 			}
 			value = seq
+		}
+		if err := validateNewChoices(field, value, nil); err != nil {
+			return err
 		}
 		if err := validateFieldValue(field, value); err != nil {
 			return err
@@ -712,6 +737,29 @@ func ListMasterDetailRows(
 			)
 			if err != nil {
 				return nil, err
+			}
+			if allActiveRowsVisible {
+				for _, column := range metaFields {
+					function, _ := column.PropsJSON["column_summary"].(string)
+					if function == "" || function == "none" || column.Type != "number" || !childVisibility.CanRead(column.Field) {
+						continue
+					}
+					var allRows []map[string]any
+					if err := recordScope(db, childDetail.Entity, uid, deptID, isSuper).Table(table).
+						Select(column.Field).Where("master_id = ? AND is_deleted = 0 AND status = 1", recordID).Find(&allRows).Error; err != nil {
+						return nil, err
+					}
+					target := column
+					if function == "count" {
+						target.PropsJSON = model.JSONObject{"scale": 0}
+					}
+					value, err := aggregateDetailRows(allRows, column.Field, column, target, MasterDetailAggregateConfig{Function: function})
+					if err != nil {
+						return nil, err
+					}
+					label := map[string]string{"sum": "合计", "avg": "平均", "max": "最大", "min": "最小", "count": "计数"}[function]
+					summaries = append(summaries, MasterDetailSummary{Field: "column_" + column.Field, Label: column.Label + label, Value: value})
+				}
 			}
 			for _, field := range fields {
 				if !allActiveRowsVisible || field.Status != model.FieldStatusEnabled || !parentVisibility.CanRead(field.Field) {
@@ -1493,7 +1541,7 @@ func createMasterDetailRow(
 	data map[string]any,
 ) (int64, error) {
 	recordID, err := CreateRecord(
-		tx, child, fields, uid, deptID, isSuper, data,
+		createOwnedRecordContext(tx, child.ID), child, fields, uid, deptID, isSuper, data,
 	)
 	if err != nil {
 		return 0, err

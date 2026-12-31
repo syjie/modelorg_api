@@ -135,3 +135,43 @@ go test ./internal/service/workflow -count=1 -v -run 'TestDesigner(DetailSamples
 | V1.6 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待记录 |
 | V1.7 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待记录 |
 | V1.8 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待记录 |
+
+## 实体设计器所见即所得改版（P0–P5）
+
+验收依据为《实体设计器所见即所得改版实施方案》。使用隔离 PostgreSQL schema，迁移 001–048 通过。后端测试连接通过 `FLOW_TEST_DB_DSN` 注入测试库及隔离 `search_path`，测试及 UI 验收产生的业务表、用户和记录均在隔离 schema 中。真实 Chrome 通过本地 API 登录，按正式入口操作；浏览器移动视口和设计器手机模式用于自动验收。
+
+最终执行 `go build ./...`、`go vet ./...`、`go test -p 1 -count=1 -json ./...`，具名 Go 测试（含子测试）共 1,046 项通过，零失败、零跳过。Web 执行 `npm run typecheck`、`npm test -- --run --maxWorkers=2`、`npm run build`，81 个测试文件共 539 项通过。Vite 构建成功，主包约 2.39 MB（gzip 约 762 KB），有既有大包体积提示。所有验收 schema 已清理。
+
+| 编号 | 验收证据及结果 |
+|---|---|
+| A01 | `Entity/index.test.tsx` 五列列表、设计链接、查询参数保留；列表返回滚动恢复实现于会话存储。实际浏览器进入实体列表并创建设计通过。 |
+| A02 | `Entity/index.test.tsx` 销售合同词表翻译、手填保护；后端名称唯一校验。未知中文按方案允许手填，未配置外部翻译服务。 |
+| A03 | `TestInitialDraftRenameDeleteAndOfflineRevision` 首版重命名、删除及禁用后恢复；流程、引用及物理表保护。 |
+| A04 | `EntityCanvas.test.tsx` 首版新增字段、布局整体保存；初始发布与兼容设计测试验证保存草稿不产生列，发布和恢复保留旧数据。 |
+| A05 | `entityCanvasLayout.test.ts` 四列等分、第五列换行；`FormLayoutRenderer.test.tsx` 容器、标签、定位及移动布局。浏览器手机切换输入保留通过。 |
+| A06 | `TestDesignDraftConcurrentWriters`、`TestEntityDesignDraftIsolationAgainstPostgres`、`EntityDraftEditor.test.tsx`，修订冲突和线上隔离。 |
+| A07 | `TestDesignDraftTrialDetailAggregate` 验证合计 16,000、税额 2,080、无业务记录及编号；`TestFlowSimulationApprovalBranchHasNoSideEffectsAgainstPostgres`；`AttachmentInput.test.tsx` 试填附件零网络写入；Chrome 真实服务端试填通过。 |
+| A08 | `TestManagedComponentValidation` 文本及富文本安全检查；附件实际 MIME 测试 `TestDesignerAttachmentMimeUsesDetectedContent`；端侧格式及既有传输回归。 |
+| A09 | `TestManagedComponentValidation` 停用选项历史值保留及禁止重新选择；固定选项标识、规则及审批回归。 |
+| A10 | `TestManagedComponentValidation` 北京时间跨年、年月锚点、日期范围回显；`TestRangeFunctions`、前端 `formula.test.ts` 跨年四小时、跨日日期首尾均计。 |
+| A11 | `TestDesignDraftTrialDetailAggregate`、`TestApplyEntityFormulasUsesDependencyOrderAndNullPolicy`、`entityCanvasLayout.test.ts`、公式引擎回归，定点运算、比例和错误处理。 |
+| A12 | `TestSerialWithoutDateContinuesAcrossYears`、`TestMasterDetailOperationScopesRequestsAgainstPostgres`、`TestManagedPrivateFlowFirstReleaseAgainstPostgres`，编号周期、请求幂等、业务草稿延迟编号及正式提交。 |
+| A13 | `TestWYSIWYGOrganizationScopeAndHistoryAgainstPostgres` 部门下级范围、越权和停用人员拦截、历史标签及隐藏字段保护；`OrganizationField.test.tsx` 树节点稳定 ID。 |
+| A14 | `TestPersonalSignatureSnapshotsAgainstPostgres`、`TestManagedPrivateFlowFirstReleaseAgainstPostgres`，个人存档、不可变快照、重放防护、流程签署延迟。 |
+| A15 | `TestWYSIWYGIdentityLookupProjectionAndCopyAgainstPostgres` 同名客户、角色候选过滤、手改地址、来源撤权、复制结构；`TestLookupLiveDisplayAndCopyAgainstPostgres`。 |
+| A16 | `MasterDetailEditor.test.tsx` 26 行跨页保留修改、仅提交两条更新；`TestMasterDetailAggregateWritesAgainstPostgres` 按完整授权范围聚合、行版本和回滚；旧流程折叠明细错误定位回归。 |
+| A17 | `TestMasterDetailAggregateWritesAgainstPostgres`、`TestOwnedSubtableJointDraftRelease`，主从事务、真实 16,000 合计、专属子表不可独立写入、联合修订和恢复、结构复制重新分配归属。 |
+| A18 | `TestWYSIWYGIdentityLookupProjectionAndCopyAgainstPostgres`、`TestEntityViewPermissionsFiltersAndPersistenceAgainstPostgres`、`TestApplyEntityFormulasComputesHiddenDependenciesAndTargets`，隐藏字段、列表与查询、引用和派生值授权。 |
+| A19 | `TestConcurrentDraftPublishAgainstPostgres`、`TestEntityDesignDraftIsolationAgainstPostgres`，并发发布、旧指纹保护。 |
+| A20 | 旧版字段、规则、视图、流程实例与版本的全量回归，保留兼容维护链接和旧移动布局。 |
+| A21 | `TestInitialDesignDraftPreparedRelease`、`TestPreparedDraftUniqueIndex`、`TestOwnedSubtableJointDraftRelease`；Chrome 显示缺物理表阻断，隔离库执行预演 DDL 后重新检查、确认发布、正式新增记录全部通过。 |
+| A22 | Chrome 1440×960 桌面及 390×844 移动视口通过空白实体、设计组件、保存、桌面试填、手机保值、预演阻断、准备结构、发布和正式新增记录；合同金额及税额通过 PostgreSQL 对照，完整业务样例的人工对照与真实手机触控待实测。 |
+
+以上表中列出的是已经自动执行或可核对的证据范围。A01–A22 的完整人工逐步操作记录，以及两名未参与开发的管理员分别独立完成客户表、销售合同、采购订单加付款计划的试用，仍需产品人员在隔离环境执行。真机触控、网关外部访问及生产切换不计入本地自动化验收。
+
+### 本地真实浏览器复现
+
+1. 登录隔离 API 的验收管理员账户，访问 `/admin/entities`，创建中文名销售合同、唯一英文 API Name。
+2. 进入三栏画布，点击单行文本，保存整体修订。打开预览，填写“技术服务合同”，点击检查试填，确认服务端校验成功。
+3. 切换手机模式，确认试填文字仍在。退出预览，点击发布，确认缺物理表时确认发布按钮禁用。
+4. 在隔离 schema 按预演所需结构执行迁移，返回设计重新预演，确认检查通过，发布成功。访问 `/app/entities/:id`，正式新增并保存同名记录，列表显示记录。将浏览器视口改为 390×844，再正式新增“移动端合同”，移动记录卡片展示新值。浏览器 `pageerror` 计数为零。

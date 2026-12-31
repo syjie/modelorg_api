@@ -112,6 +112,9 @@ func syncFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec, allowSc
 				}
 			}
 			if !exists {
+				if typ == "signature" && e.Status == model.EntityStatusPublished {
+					return ErrDesignDraftRequired
+				}
 				newCount++
 			}
 			if typ == "lookup" || typ == "masterDetail" {
@@ -378,6 +381,9 @@ func validateSyncRelation(
 	if rel == nil || rel.TargetEntityID <= 0 {
 		return ErrRelationRequired
 	}
+	if err := validateOwnedTarget(tx, entityID, rel.TargetEntityID, fieldType); err != nil {
+		return err
+	}
 	var count int64
 	if err := tx.Model(&model.Entity{}).Where("id = ?", rel.TargetEntityID).Count(&count).Error; err != nil {
 		return err
@@ -602,4 +608,62 @@ func mergeRelationWriteback(
 		merged[key] = value
 	}
 	return merged
+}
+
+// SyncInitialFlowFields keeps an unpublished private flow's form definition and
+// its managed entity draft at the same revision without touching business tables.
+func SyncInitialFlowFields(db *gorm.DB, uid, entityID int64, specs []FieldSyncSpec) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := LockEntityDesign(tx, entityID); err != nil {
+			return err
+		}
+		var entity model.Entity
+		if err := tx.First(&entity, entityID).Error; err != nil {
+			return err
+		}
+		if !entity.IsSystem || entity.Status != model.EntityStatusDraft || entity.PublishedVersionID != nil {
+			return ErrDesignDraftRequired
+		}
+		draft, err := GetDesignDraft(tx, entityID)
+		if err != nil {
+			return err
+		}
+		if draft == nil || draft.BaseVersionID != 0 {
+			return ErrDesignDraftRequired
+		}
+		before, err := currentDesignSnapshot(tx, entityID)
+		if err != nil {
+			return err
+		}
+		metadata, err := designMetadata(before)
+		if err != nil {
+			return err
+		}
+		if !sameJSONValue(metadata, draft.DesignJSON) {
+			return ErrVersionConflict
+		}
+		if err := SyncFields(publishingDesign(tx, entityID), uid, entityID, specs); err != nil {
+			return err
+		}
+		after, err := currentDesignSnapshot(tx, entityID)
+		if err != nil {
+			return err
+		}
+		next, err := designMetadata(after)
+		if err != nil {
+			return err
+		}
+		if sameJSONValue(next, metadata) {
+			return nil
+		}
+		result := tx.Model(&model.EntityDesignDraft{}).Where("entity_id = ? AND revision = ?", entityID, draft.Revision).
+			Updates(map[string]any{"design_json": next, "revision": draft.Revision + 1, "update_uid": uid, "update_time": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrVersionConflict
+		}
+		return audit.Record(tx, draft.TableName(), entityID, model.LogEventUpdate, "revision", fmt.Sprint(draft.Revision), fmt.Sprint(draft.Revision+1), uid)
+	})
 }

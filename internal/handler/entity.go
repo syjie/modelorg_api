@@ -47,6 +47,7 @@ func entityErr(c *gin.Context, err error) {
 		errors.Is(err, entity.ErrDesignRevisionConflict),
 		errors.Is(err, entity.ErrUniqueConflict),
 		errors.Is(err, entity.ErrVersionConflict),
+		errors.Is(err, entity.ErrSignatureConflict),
 		errors.Is(err, entity.ErrDesignDraftRequired),
 		errors.Is(err, entity.ErrViewNameConflict),
 		errors.Is(err, entity.ErrViewVersionConflict),
@@ -146,7 +147,7 @@ func EntityDetail(db *gorm.DB) gin.HandlerFunc {
 func EntityRuntimeDetail(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		entityID := pathID(c)
-		if err := system.CheckRuntimeEntitySchemaAccess(db, systemActor(c), entityID); err != nil {
+		if err := entity.CheckRuntimeSchemaAccess(db, systemActor(c), entityID); err != nil {
 			entityErr(c, err)
 			return
 		}
@@ -201,6 +202,10 @@ func EntityPublish(db, ddlDB *gorm.DB) gin.HandlerFunc {
 		}
 		if err := bindOptionalJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		if req.Revision < 0 {
+			response.Error(c, 400, "草稿修订号无效")
 			return
 		}
 		if req.Revision > 0 {
@@ -496,7 +501,7 @@ func EntityDataMasterDetails(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
 		entityID := pathID(c)
-		if err := system.CheckRuntimeEntitySchemaAccess(
+		if err := entity.CheckRuntimeSchemaAccess(
 			db, systemActor(c), entityID,
 		); err != nil {
 			entityErr(c, err)
@@ -581,7 +586,7 @@ func EntityLookupCandidates(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
 		entityID := pathID(c)
-		if err := system.CheckRuntimeEntitySchemaAccess(db, systemActor(c), entityID); err != nil {
+		if err := entity.CheckRuntimeSchemaAccess(db, systemActor(c), entityID); err != nil {
 			entityErr(c, err)
 			return
 		}
@@ -645,6 +650,13 @@ func RegisterEntityAdminRoutes(admin *gin.RouterGroup, db, ddlDB *gorm.DB) {
 	admin.POST("/:id/relations/preview", EntityRelationPreview(db))
 	admin.POST("/:id/publish", EntityPublish(db, ddlDB))
 	admin.POST("/:id/offline", EntityOffline(db))
+	admin.POST("/:id/enable", func(c *gin.Context) {
+		if err := entity.EnableEntity(db, cur(c).UID, pathID(c)); err != nil {
+			entityErr(c, err)
+			return
+		}
+		response.OK(c, gin.H{"status": "published"})
+	})
 
 	admin.POST("/:id/fields/preview", FieldPreview(db))
 	admin.POST("/:id/fields/batch", FieldBatchAdd(db))
@@ -682,6 +694,20 @@ func RegisterEntityLegacyAdminRoutes(legacy *gin.RouterGroup, db, ddlDB *gorm.DB
 
 // RegisterEntityAppRoutes 注册应用端实体元数据、布局与记录运行路由。
 func RegisterEntityAppRoutes(authed *gin.RouterGroup, db *gorm.DB) {
+	authed.GET("/entity/:id/fields/:fieldId/organization-options", func(c *gin.Context) {
+		fieldID, err := strconv.ParseInt(c.Param("fieldId"), 10, 64)
+		if err != nil || fieldID <= 0 {
+			response.Error(c, 400, "字段标识无效")
+			return
+		}
+		result, err := entity.RuntimeOrganizationOptions(db, systemActor(c), pathID(c), fieldID, cur(c).DeptID)
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	})
+	authed.GET("/regions", func(c *gin.Context) { response.OK(c, entity.RegionOptions()) })
 	authed.GET("/entity/:id", EntityRuntimeDetail(db))
 	authed.GET("/entity/:id/layouts/:layoutType", EntityRuntimeLayoutGet(db))
 	authed.GET("/entity/:id/views", EntityRuntimeViewsList(db))

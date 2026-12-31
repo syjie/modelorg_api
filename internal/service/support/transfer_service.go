@@ -144,7 +144,7 @@ func ExportImportTemplate(db *gorm.DB, entityID, uid int64, isSuper bool) (*Tran
 	}
 	writable := make([]model.EntityField, 0, len(detail.Fields))
 	for _, field := range detail.Fields {
-		if policy.CanWrite(field.Field) && !entity.IsComputedField(field) {
+		if policy.CanWrite(field.Field) && !entity.IsComputedField(field) && field.Type != "signature" {
 			writable = append(writable, field)
 		}
 	}
@@ -383,9 +383,14 @@ func formatExportCell(f model.EntityField, v any) string {
 	if v == nil {
 		return ""
 	}
+	if formatted, ok := entity.FormatTemporalValue(f, v); ok {
+		return formatted
+	}
 	switch f.Type {
 	case "masterDetail":
 		return ""
+	case "signature":
+		return "已签署"
 	case "switch":
 		if toBoolLoose(v) {
 			return "是"
@@ -620,7 +625,7 @@ func buildImportPlan(headers []string, fields []model.EntityField) (*importPlan,
 	allEnabled := enabledFieldsSorted(fields)
 	enabled := make([]model.EntityField, 0, len(allEnabled))
 	for _, field := range allEnabled {
-		if !entity.IsComputedField(field) {
+		if !entity.IsComputedField(field) && field.Type != "signature" {
 			enabled = append(enabled, field)
 		}
 	}
@@ -921,13 +926,28 @@ func convertImportCell(f model.EntityField, raw string) (any, error) {
 		return id, nil
 	case "location":
 		return parseLocationCell(s)
+	case "datetimerange":
+		if f.PropsJSON["designer_component"] == "datetimerange" {
+			parts := strings.Split(s, " ~ ")
+			if len(parts) != 2 {
+				return nil, fmt.Errorf("日期时间范围格式应为开始 ~ 结束")
+			}
+			return entity.NormalizeTemporalValue(f, parts)
+		}
+		return s, nil
 	case "date":
+		if f.PropsJSON["designer_component"] == "date" {
+			return entity.NormalizeTemporalValue(f, s)
+		}
 		t, ok := parseFlexibleDateTime(s)
 		if !ok {
 			return nil, fmt.Errorf("日期格式不正确：%s", s)
 		}
 		return t.Format("2006-01-02"), nil
 	case "datetime":
+		if f.PropsJSON["designer_component"] == "datetime" {
+			return entity.NormalizeTemporalValue(f, s)
+		}
 		return parseDatetimeCell(s)
 	case "time":
 		t, ok := parseTimeOfDay(s)

@@ -27,6 +27,8 @@ type Entity struct {
 	FieldAclEnabled    bool       `gorm:"not null;default:false" json:"field_acl_enabled"`
 	DesignRevision     int64      `gorm:"not null;default:0" json:"design_revision"`
 	PublishedVersionID *int64     `json:"published_version_id,omitempty"`
+	OwnerEntityID      *int64     `json:"owner_entity_id,omitempty"`
+	OwnerFieldCode     string     `json:"owner_field_code,omitempty"`
 	Status             int        `gorm:"not null;default:0" json:"status"`
 	Version            int        `gorm:"not null;default:0" json:"version"`
 	LabelsJSON         JSONObject `gorm:"type:jsonb" json:"labels_json"`

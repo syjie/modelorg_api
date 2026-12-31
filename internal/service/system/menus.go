@@ -149,13 +149,13 @@ func normalizeMenuTarget(db *gorm.DB, targetType string, targetID int64, targetK
 	switch targetType {
 	case model.MenuTargetTypeEntity:
 		var e model.Entity
-		if err := db.Select("id", "status", "is_system").First(&e, targetID).Error; err != nil {
+		if err := db.Select("id", "status", "is_system", "owner_entity_id").First(&e, targetID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return "", 0, "", "", ErrMenuTargetUnavailable
 			}
 			return "", 0, "", "", err
 		}
-		if e.IsSystem || e.Status != model.EntityStatusPublished {
+		if e.IsSystem || e.OwnerEntityID != nil || e.Status != model.EntityStatusPublished {
 			return "", 0, "", "", ErrMenuTargetUnavailable
 		}
 	case model.MenuTargetTypeFlow:

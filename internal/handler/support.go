@@ -12,6 +12,7 @@ import (
 	"modelorg-api/internal/service/entity"
 	"modelorg-api/internal/service/support"
 	"modelorg-api/internal/service/system"
+	"modelorg-api/internal/service/workflow"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -93,6 +94,10 @@ func AttachmentUpload(db *gorm.DB, dir string) gin.HandlerFunc {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
+		if err := support.CheckAttachmentUpload(db, systemActor(c), u.DeptID, entityID, recordID); err != nil {
+			entityErr(c, err)
+			return
+		}
 		src, err := fh.Open()
 		if err != nil {
 			response.Error(c, 400, "读取上传文件失败："+err.Error())
@@ -118,6 +123,15 @@ func AttachmentUpload(db *gorm.DB, dir string) gin.HandlerFunc {
 // AttachmentDownload 下载附件文件流（不套 {code,msg,data}）。
 func AttachmentDownload(db *gorm.DB, dir string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		dto, err := support.GetAttachment(db, pathID(c))
+		if err != nil {
+			supportErr(c, err)
+			return
+		}
+		if err := checkAttachmentRequestAccess(c, db, *dto); err != nil {
+			supportErr(c, err)
+			return
+		}
 		st, err := support.OpenAttachment(db, dir, pathID(c))
 		if err != nil {
 			supportErr(c, err)
@@ -145,6 +159,10 @@ func AttachmentMeta(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		dto, err := support.GetAttachment(db, pathID(c))
 		if err != nil {
+			supportErr(c, err)
+			return
+		}
+		if err := checkAttachmentRequestAccess(c, db, *dto); err != nil {
 			supportErr(c, err)
 			return
 		}
@@ -182,7 +200,18 @@ func AttachmentList(db *gorm.DB) gin.HandlerFunc {
 			supportErr(c, err)
 			return
 		}
-		response.OK(c, gin.H{"list": list})
+		visible := make([]support.AttachmentDTO, 0, len(list))
+		for _, item := range list {
+			if err := checkAttachmentRequestAccess(c, db, item); err != nil {
+				if errors.Is(err, support.ErrForbidden) {
+					continue
+				}
+				supportErr(c, err)
+				return
+			}
+			visible = append(visible, item)
+		}
+		response.OK(c, gin.H{"list": visible})
 	}
 }
 
@@ -454,4 +483,21 @@ func formOrQueryInt(c *gin.Context, key string) (int64, error) {
 		raw = strings.TrimSpace(c.Query(key))
 	}
 	return parseOptionalNonNegativeInt(raw, key)
+}
+
+func checkAttachmentRequestAccess(c *gin.Context, db *gorm.DB, attachment support.AttachmentDTO) error {
+	if raw := c.Query("instance_id"); raw != "" && attachment.RecordID > 0 {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			return support.ErrForbidden
+		}
+		if err := workflow.CheckInstanceAttachmentAccess(db, flowActor(c), id, attachment.EntityID, attachment.RecordID, attachment.ID); err != nil {
+			if errors.Is(err, entity.ErrNoPermission) || errors.Is(err, workflow.ErrNoPermission) {
+				return support.ErrForbidden
+			}
+			return err
+		}
+		return nil
+	}
+	return support.CheckAttachmentAccess(db, attachment, systemActor(c), cur(c).DeptID)
 }
