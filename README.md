@@ -1,6 +1,21 @@
-# ModelOrg API（Go）
+# ModelOrg API
 
-全新系统后端：Go + Gin + GORM + PostgreSQL。
+ModelOrg 是一套可配置的组织业务系统：通过实体设计器定义业务对象与字段，
+通过流程设计器编排审批流程，发布后即可在应用端运行，无需为每个业务单独开发。
+本仓库是后端服务，前端见 [modelorg_web](https://github.com/syjie/modelorg_web)。
+
+## 功能
+
+- **实体设计器**：实体/字段/关系/布局/权限配置，发布时生成真实物理表（DDL），支持草稿、预览、发布与下架
+- **流程引擎**：流程定义与版本、发起、待办、审批、并行/子流程、暂停与撤回
+- **应用运行**：已发布实体的数据增删改查、导入导出、附件、行内编辑与乐观锁
+- **系统管理**：用户、部门、角色、菜单（三级导航）、批量导入用户
+- **审计日志**：字段级旧值/新值记录，可按表、事件、操作人、时间范围筛选
+- **站内消息**：待办与流程通知、未读徽标
+
+## 技术栈
+
+Go + Gin + GORM + PostgreSQL，JWT 鉴权，启动时自动执行 SQL 迁移。
 
 ## 本地启动
 
@@ -240,3 +255,7 @@ createdb -h /tmp/pg -p 5433 -U postgres modelorg
 ```
 
 然后以 `DB_HOST=/tmp/pg DB_PORT=5433 DB_USER=postgres DB_PASSWORD= DB_NAME=modelorg make run` 启动后端。
+
+## 开源协议
+
+本项目采用 [MIT 协议](LICENSE) 开源。
