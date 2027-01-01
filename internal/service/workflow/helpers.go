@@ -44,6 +44,8 @@ type fieldChange struct {
 	New   string
 }
 
+// valueText keeps audit timestamp strings in the business timezone, independent
+// of the database session or OS timezone used to load the timestamp.
 func valueText(v any) string {
 	switch x := v.(type) {
 	case nil:
@@ -56,12 +58,12 @@ func valueText(v any) string {
 		}
 		return "false"
 	case time.Time:
-		return x.Format(time.RFC3339Nano)
+		return x.In(apptime.Location).Format(time.RFC3339Nano)
 	case *time.Time:
 		if x == nil {
 			return ""
 		}
-		return x.Format(time.RFC3339Nano)
+		return x.In(apptime.Location).Format(time.RFC3339Nano)
 	default:
 		raw, err := json.Marshal(x)
 		if err == nil {
