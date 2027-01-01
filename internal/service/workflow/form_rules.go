@@ -65,6 +65,19 @@ func formFormulasFromDesign(form map[string]any) ([]formula.Config, error) {
 	return result, nil
 }
 
+// formFormulaTargets distinguishes user-input fields from server-calculated targets.
+func formFormulaTargets(form map[string]any) (map[string]bool, error) {
+	configs, err := formFormulasFromDesign(form)
+	if err != nil {
+		return nil, err
+	}
+	targets := make(map[string]bool, len(configs))
+	for _, config := range configs {
+		targets[strings.TrimSpace(config.Target)] = true
+	}
+	return targets, nil
+}
+
 func formFieldFormulaType(spec FormFieldSpec) string {
 	return entity.FormulaValueType(model.EntityField{Type: spec.EntityType})
 }
@@ -787,6 +800,10 @@ func formBaseStates(
 	if err != nil {
 		return nil, fmt.Errorf("%w：%v", entity.ErrValidateFailed, err)
 	}
+	formulaTargets, err := formFormulaTargets(form)
+	if err != nil {
+		return nil, fmt.Errorf("%w：%v", entity.ErrValidateFailed, err)
+	}
 	specByField := make(map[string]FormFieldSpec, len(specs))
 	for _, spec := range specs {
 		specByField[spec.Field] = spec
@@ -810,11 +827,16 @@ func formBaseStates(
 		} else if nodeAllowed != nil {
 			editable = false
 		}
-		if field.Type != "signature" && !entity.IsRuleWritableField(field) {
+		spec, bound := specByField[field.Field]
+		// A calculate control is never editable by users. Its configured form
+		// formula may write only when the underlying entity and node permit it.
+		formulaCalculate := bound && spec.DesignType == "calculate" &&
+			field.Type == "number" && !field.IsSystem && !entity.IsComputedField(field) &&
+			formulaTargets[field.Field]
+		if field.Type != "signature" && !entity.IsRuleWritableField(field) && !formulaCalculate {
 			editable = false
 		}
-		spec, bound := specByField[field.Field]
-		if bound && !formRuleFieldWritable(spec) && !(field.Type == "signature" && spec.EntityType == "signature") || !bound && len(specByField) > 0 && !field.IsSystem {
+		if bound && !formRuleFieldWritable(spec) && !formulaCalculate && !(field.Type == "signature" && spec.EntityType == "signature") || !bound && len(specByField) > 0 && !field.IsSystem {
 			editable = false
 		}
 		base[field.Field] = rules.State{
@@ -838,7 +860,14 @@ func validateSubmittedFormCreate(
 	if err != nil {
 		return err
 	}
+	targets, err := formFormulaTargets(form)
+	if err != nil {
+		return fmt.Errorf("%w：%v", entity.ErrValidateFailed, err)
+	}
 	for field := range values {
+		if targets[field] {
+			return fmt.Errorf("%w：不能提交计算字段 %s", entity.ErrNoPermission, field)
+		}
 		if field == "title" {
 			continue
 		}
@@ -862,7 +891,14 @@ func validateSubmittedFormUpdate(
 	if err != nil {
 		return err
 	}
+	targets, err := formFormulaTargets(form)
+	if err != nil {
+		return fmt.Errorf("%w：%v", entity.ErrValidateFailed, err)
+	}
 	for field, value := range patch {
+		if targets[field] && !sameFormValue(record[field], value) {
+			return fmt.Errorf("%w：不能修改计算字段 %s", entity.ErrNoPermission, field)
+		}
 		if field == "title" {
 			continue
 		}

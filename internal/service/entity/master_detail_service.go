@@ -189,7 +189,7 @@ func CreateRecordWithDetailsScoped(
 	if err := validateWritablePatch(policy, fields, data, e); err != nil {
 		return MasterDetailSaveResult{}, err
 	}
-	if err := rejectComputedFieldPatch(fields, data); err != nil {
+	if err := rejectComputedFieldPatchForWrite(db, fields, data); err != nil {
 		return MasterDetailSaveResult{}, err
 	}
 	digest, err := masterDetailDigest(

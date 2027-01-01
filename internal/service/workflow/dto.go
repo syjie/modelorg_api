@@ -97,6 +97,21 @@ type FlowDefinitionListItem struct {
 	NodeCount  int64  `json:"node_count"`
 }
 
+// MarshalJSON 保留列表附加字段，避免匿名嵌入的 FlowDefinitionDTO.MarshalJSON 吞掉它们。
+func (d FlowDefinitionListItem) MarshalJSON() ([]byte, error) {
+	type definitionAlias FlowDefinitionDTO
+	var flowJSON *[]map[string]any
+	if d.FlowJSON != nil {
+		flowJSON = &d.FlowJSON
+	}
+	return json.Marshal(struct {
+		definitionAlias
+		FlowJSON   *[]map[string]any `json:"flow_json,omitempty"`
+		EntityName string            `json:"entity_name"`
+		NodeCount  int64             `json:"node_count"`
+	}{definitionAlias: definitionAlias(d.FlowDefinitionDTO), FlowJSON: flowJSON, EntityName: d.EntityName, NodeCount: d.NodeCount})
+}
+
 // FlowDefinitionPage 流程定义分页结果。
 type FlowDefinitionPage struct {
 	Total int64                    `json:"total"`

@@ -268,8 +268,13 @@ func ApproveTask(db *gorm.DB, actor Actor, instanceID, taskID int64, in ApproveI
 					return err
 				}
 			}
+			targets, err := formFormulaTargets(inst.FormSnapshotJSON)
+			if err != nil {
+				return err
+			}
+			recordTx := entity.WithWorkflowCalculatedFields(tx, ed.Entity.ID, targets)
 			saved, err := entity.UpdateRecordWithDetailsScoped(
-				tx,
+				recordTx,
 				ed.Entity,
 				ed.Fields,
 				actor.UID,
@@ -606,8 +611,13 @@ func ResubmitInstance(db *gorm.DB, actor Actor, instanceID int64, in ResubmitInp
 					return err
 				}
 			}
+			targets, err := formFormulaTargets(inst.FormSnapshotJSON)
+			if err != nil {
+				return err
+			}
+			recordTx := entity.WithWorkflowCalculatedFields(tx, ed.Entity.ID, targets)
 			saved, err := entity.UpdateRecordWithDetailsScoped(
-				tx,
+				recordTx,
 				ed.Entity,
 				ed.Fields,
 				actor.UID,

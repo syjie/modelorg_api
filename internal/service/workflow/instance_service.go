@@ -194,10 +194,15 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 			if err != nil {
 				return err
 			}
+			targets, err := formFormulaTargets(snap.Form)
+			if err != nil {
+				return err
+			}
+			recordTx := entity.WithWorkflowCalculatedFields(tx, ed.Entity.ID, targets)
 			var newID int64
 			if in.Details.Present || in.RequestID != "" {
 				result, createErr := entity.CreateRecordWithDetailsScoped(
-					tx,
+					recordTx,
 					ed.Entity,
 					ed.Fields,
 					actor.UID,
@@ -215,7 +220,7 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 				newID = result.ID
 			} else {
 				newID, err = entity.CreateRecord(
-					tx,
+					recordTx,
 					ed.Entity,
 					ed.Fields,
 					actor.UID,

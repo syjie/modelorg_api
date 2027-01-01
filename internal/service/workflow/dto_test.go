@@ -3,6 +3,7 @@ package workflow
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"modelorg-api/internal/model"
@@ -303,5 +304,29 @@ func TestFlowDefinitionDTOMarshalFlowJSON(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0]["nodeId"] != "n1" {
 		t.Fatalf("nodes flow_json = %+v", nodes)
+	}
+}
+
+func TestFlowDefinitionListItemMarshalIncludesListFields(t *testing.T) {
+	for _, count := range []int64{0, 3} {
+		item := FlowDefinitionListItem{
+			FlowDefinitionDTO: FlowDefinitionDTO{ID: 42, Name: "测试"},
+			EntityName:        "申请单", NodeCount: count,
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if string(decoded["id"]) != "42" || string(decoded["entity_name"]) != `"申请单"` ||
+			string(decoded["node_count"]) != fmt.Sprint(count) {
+			t.Fatalf("incorrect list row: %s", raw)
+		}
+		if _, exists := decoded["flow_json"]; exists {
+			t.Fatalf("nil flow_json should be omitted: %s", raw)
+		}
 	}
 }

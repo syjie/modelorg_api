@@ -400,7 +400,7 @@ func applyEntityRulesWithVariables(
 			continue
 		}
 		if submittedChanges[field] && !IsComputedField(meta) &&
-			(!state.Visible || state.Readonly) {
+			(!state.Visible || state.Readonly && !isWorkflowCalculatedField(tx, meta)) {
 			return nil, fmt.Errorf(
 				"%w：不能提交联动隐藏或只读字段 %s",
 				ErrNoPermission,

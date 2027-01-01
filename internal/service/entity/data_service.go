@@ -119,7 +119,7 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 	if err := validateWritablePatch(policy, fields, data, e); err != nil {
 		return 0, err
 	}
-	if err := rejectComputedFieldPatch(fields, data); err != nil {
+	if err := rejectComputedFieldPatchForWrite(db, fields, data); err != nil {
 		return 0, err
 	}
 	var recordID int64
@@ -357,7 +357,7 @@ func ValidateAutomationUpdateFields(
 	if err := validateWritablePatch(policy, fields, patch, e); err != nil {
 		return err
 	}
-	if err := rejectComputedFieldPatch(fields, patch); err != nil {
+	if err := rejectComputedFieldPatchForWrite(db, fields, patch); err != nil {
 		return err
 	}
 	return nil
@@ -396,7 +396,7 @@ func updateRecord(
 	if err := validateWritablePatch(policy, fields, patch, e); err != nil {
 		return err
 	}
-	if err := rejectComputedFieldPatch(fields, patch); err != nil {
+	if err := rejectComputedFieldPatchForWrite(db, fields, patch); err != nil {
 		return err
 	}
 	table := EntityTableName(e.APIName)

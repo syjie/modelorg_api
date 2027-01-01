@@ -131,6 +131,10 @@ func PreviewFlowDesign(
 	if err != nil {
 		return nil, err
 	}
+	// 自建表单的未保存字段只在内存预览中补齐；不写实体元数据、物理列或权限。
+	if snapshot.definition.FormMode == model.FlowFormModeSelf && snapshot.entity != nil {
+		snapshot.entity = previewSelfFormFields(snapshot.entity, snapshot.specs)
+	}
 	identityUID := input.IdentityUID
 	if identityUID == 0 {
 		identityUID = actor.UID
@@ -207,6 +211,7 @@ func PreviewFlowDesign(
 	operationVisibility := entity.NewFieldVisibility(
 		operationPolicy, snapshot.entity.Fields,
 	)
+	formulaTargets, _ := formFormulaTargets(snapshot.form)
 	inputTestData := input.TestData
 	if inputTestData == nil {
 		inputTestData = map[string]any{}
@@ -277,7 +282,7 @@ func PreviewFlowDesign(
 		if !readable {
 			continue
 		}
-		if raw, exists := inputTestData[spec.Field]; exists && !entity.IsComputedField(fieldByCode[spec.Field]) {
+		if raw, exists := inputTestData[spec.Field]; exists && !entity.IsComputedField(fieldByCode[spec.Field]) && !formulaTargets[spec.Field] {
 			if entityField, ok := fieldByCode[spec.Field]; ok && entityField.Type == "number" && raw != nil {
 				if normalized, normalizeErr := formula.NormalizeNumber(raw); normalizeErr == nil {
 					raw = normalized
@@ -285,7 +290,7 @@ func PreviewFlowDesign(
 			}
 			initialValues[spec.Field] = raw
 			hasInitialValue[spec.Field] = true
-		} else if entityField, exists := fieldByCode[spec.Field]; exists {
+		} else if entityField, exists := fieldByCode[spec.Field]; exists && !formulaTargets[spec.Field] {
 			value := entity.ComputeDefaultAt(&entityField, identityUID, user.DeptID, previewNow)
 			initialValues[spec.Field] = value
 			hasInitialValue[spec.Field] = value != nil
@@ -500,6 +505,12 @@ func PreviewFlowDesign(
 				effectiveValue = normalized
 			}
 		}
+		if formulaTargets[spec.Field] || entity.IsComputedField(fieldByCode[spec.Field]) {
+			if state == FieldStateEdit {
+				state = FieldStateRead
+			}
+			reasons = append(reasons, "计算字段由公式生成，只读")
+		}
 		if formulaSensitive[spec.Field] {
 			effectiveValue = initialValues[spec.Field]
 			hasValue = hasInitialValue[spec.Field]
@@ -611,6 +622,31 @@ const (
 	FieldStateRead   = "read"
 	FieldStateEdit   = "edit"
 )
+
+// previewSelfFormFields supplies new draft-only scalar metadata for validation and
+// formula evaluation. Existing (including disabled) fields keep their persisted
+// identity and authorization; new relational fields need a saved relation.
+func previewSelfFormFields(detail *entity.EntityDetail, specs []FormFieldSpec) *entity.EntityDetail {
+	copyDetail := *detail
+	copyDetail.Fields = append([]model.EntityField(nil), detail.Fields...)
+	existing := make(map[string]bool, len(detail.Fields))
+	for _, field := range detail.Fields {
+		existing[field.Field] = true
+	}
+	for _, spec := range specs {
+		if !spec.Sync || existing[spec.Field] || spec.Relation != nil {
+			continue
+		}
+		copyDetail.Fields = append(copyDetail.Fields, model.EntityField{
+			EntityID: detail.Entity.ID, Field: spec.Field, Type: spec.EntityType,
+			Label: spec.Title, PropsJSON: spec.Props, ValidateJSON: spec.Validate,
+			OptionsJSON: spec.Options, DefaultSource: spec.DefaultSource,
+			Sort: spec.Sort, Status: model.FieldStatusEnabled,
+		})
+		existing[spec.Field] = true
+	}
+	return &copyDetail
+}
 
 func loadDesignSnapshot(
 	db *gorm.DB,
