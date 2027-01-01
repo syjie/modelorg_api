@@ -69,14 +69,13 @@ func EntityCreate(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
 		var req struct {
-			Name       string         `json:"name"`
-			APIName    string         `json:"api_name"`
-			TitleField string         `json:"title_field"`
-			AclMode    string         `json:"acl_mode"`
-			AclUIDJSON []int64        `json:"acl_uid_json"`
-			Remark     string         `json:"remark"`
-			IsSystem   bool           `json:"is_system"`
-			LabelsJSON map[string]any `json:"labels_json"`
+			Name       string  `json:"name"`
+			APIName    string  `json:"api_name"`
+			TitleField string  `json:"title_field"`
+			AclMode    string  `json:"acl_mode"`
+			AclUIDJSON []int64 `json:"acl_uid_json"`
+			Remark     string  `json:"remark"`
+			IsSystem   bool    `json:"is_system"`
 		}
 		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
@@ -90,7 +89,6 @@ func EntityCreate(db *gorm.DB) gin.HandlerFunc {
 			AclUIDJSON: req.AclUIDJSON,
 			Remark:     req.Remark,
 			IsSystem:   req.IsSystem,
-			LabelsJSON: req.LabelsJSON,
 		})
 		if err != nil {
 			entityErr(c, err)

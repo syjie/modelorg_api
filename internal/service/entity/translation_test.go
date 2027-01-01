@@ -20,7 +20,7 @@ func TestTranslateDesignText(t *testing.T) {
 		}))
 		defer server.Close()
 		result, err := TranslateDesignText(context.Background(), &config.Config{TranslationURL: server.URL, TranslationProvider: "mymemory"}, "设备巡检记录")
-		if err != nil || result.Text != "Equipment Inspection Record" || result.Code != "equipment_inspection_record" {
+		if err != nil || result.Code != "equipment_inspection_record" {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
 	})

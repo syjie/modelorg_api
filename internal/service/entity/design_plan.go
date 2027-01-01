@@ -300,15 +300,13 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 				plan.add("enable", field.Field, "重新启用已有字段", false)
 			}
 		}
-		optionsChanged := !sameJSONValue(old.OptionsJSON, field.OptionsJSON)
-		optionTranslationOnly := optionsChanged && sameJSONValue(optionsWithoutTranslation(old.OptionsJSON), optionsWithoutTranslation(field.OptionsJSON))
-		if old.Label != field.Label || !sameJSONValue(old.LabelsJSON, field.LabelsJSON) || optionTranslationOnly || old.Sort != field.Sort || old.DefaultSource != field.DefaultSource || !sameJSONValue(old.PropsJSON, field.PropsJSON) {
+		if old.Label != field.Label || old.Sort != field.Sort || old.DefaultSource != field.DefaultSource || !sameJSONValue(old.PropsJSON, field.PropsJSON) {
 			plan.add("display", field.Field, "显示名称、顺序、默认值或属性调整", false)
 		}
 		if fieldWriterChanged(old, field) {
 			plan.add("formula", field.Field, "计算公式变更，历史行不自动回填", false)
 		}
-		if !sameJSONValue(old.ValidateJSON, field.ValidateJSON) || (optionsChanged && !optionTranslationOnly) {
+		if !sameJSONValue(old.ValidateJSON, field.ValidateJSON) || !sameJSONValue(old.OptionsJSON, field.OptionsJSON) {
 			impact, err := CheckFieldConstraintTightening(tx, live.Entity, live.Fields, old.ID, ConstraintCandidate{ValidateJSON: field.ValidateJSON, OptionsJSON: field.OptionsJSON, PropsJSON: field.PropsJSON})
 			if err != nil {
 				return nil, nil, err

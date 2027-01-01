@@ -17,9 +17,8 @@ import (
 	"modelorg-api/internal/config"
 )
 
-// TranslationResult 返回英文文案和适合元数据编码的建议。
+// TranslationResult 返回由英文译文生成的 API Name 建议。
 type TranslationResult struct {
-	Text string `json:"text"`
 	Code string `json:"code"`
 }
 
@@ -36,7 +35,7 @@ func TranslateDesignText(ctx context.Context, cfg *config.Config, text string) (
 	translated := text
 	if strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
 		if cfg.TranslationURL == "" || cfg.TranslationURL == "off" {
-			return TranslationResult{}, errors.New("尚未配置翻译服务，请手动填写英文")
+			return TranslationResult{}, errors.New("尚未配置翻译服务，请手动填写编码")
 		}
 		if cfg.TranslationProvider == "libretranslate" {
 			var err error
@@ -67,7 +66,7 @@ func TranslateDesignText(ctx context.Context, cfg *config.Config, text string) (
 			return TranslationResult{}, errors.New("翻译服务类型配置错误")
 		}
 		if translated == "" || strings.ContainsFunc(translated, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
-			return TranslationResult{}, errors.New("未获得有效英文译文，请手动填写")
+			return TranslationResult{}, errors.New("未获得有效英文译文，请手动填写编码")
 		}
 	}
 	code := strings.Trim(nonCode.ReplaceAllString(strings.ToLower(translated), "_"), "_")
@@ -75,9 +74,9 @@ func TranslateDesignText(ctx context.Context, cfg *config.Config, text string) (
 		code = strings.TrimRight(code[:53], "_")
 	}
 	if len(code) < 2 || code[0] < 'a' || code[0] > 'z' {
-		code = ""
+		return TranslationResult{}, errors.New("无法生成有效英文编码，请手动填写")
 	}
-	return TranslationResult{Text: translated, Code: code}, nil
+	return TranslationResult{Code: code}, nil
 }
 
 func translateSegment(ctx context.Context, cfg *config.Config, text string) (string, error) {
@@ -109,11 +108,11 @@ func translateSegment(ctx context.Context, cfg *config.Config, text string) (str
 		} `json:"responseData"`
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data) != nil || data.ResponseStatus != 200 {
-		return "", errors.New("翻译服务暂时不可用或额度已用完，请手动填写英文")
+		return "", errors.New("翻译服务暂时不可用或额度已用完，请手动填写编码")
 	}
 	translated := strings.TrimSpace(html.UnescapeString(data.ResponseData.TranslatedText))
 	if translated == "" || strings.ContainsFunc(translated, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
-		return "", errors.New("未获得有效英文译文，请手动填写")
+		return "", errors.New("未获得有效英文译文，请手动填写编码")
 	}
 	return translated, nil
 }
@@ -140,7 +139,7 @@ func translateLibre(ctx context.Context, cfg *config.Config, text string) (strin
 		TranslatedText string `json:"translatedText"`
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data) != nil {
-		return "", errors.New("翻译服务暂时不可用或额度已用完，请手动填写英文")
+		return "", errors.New("翻译服务暂时不可用或额度已用完，请手动填写编码")
 	}
 	return strings.TrimSpace(data.TranslatedText), nil
 }

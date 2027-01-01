@@ -195,13 +195,6 @@ func saveOwnedSubtables(tx *gorm.DB, uid int64, parent *model.Entity, prior, nex
 		candidate := *item.Design
 		childEntity := *actual
 		childEntity.Name = field.Label
-		if english, ok := field.LabelsJSON["en"].(string); ok {
-			childEntity.LabelsJSON = cloneJSONObject(childEntity.LabelsJSON)
-			if childEntity.LabelsJSON == nil {
-				childEntity.LabelsJSON = model.JSONObject{}
-			}
-			childEntity.LabelsJSON["en"] = english
-		}
 		childEntity.AclMode = next.Entity.AclMode
 		childEntity.AclUIDJSON = next.Entity.AclUIDJSON
 		candidate.Entity = &childEntity

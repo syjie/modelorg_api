@@ -34,7 +34,6 @@ type FieldInput struct {
 	Field         string           `json:"field"`
 	Type          string           `json:"type"`
 	Label         string           `json:"label"`
-	LabelsJSON    map[string]any   `json:"labels_json"`
 	ValidateJSON  map[string]any   `json:"validate_json"`
 	OptionsJSON   []map[string]any `json:"options_json"`
 	PropsJSON     map[string]any   `json:"props_json"`
@@ -47,7 +46,6 @@ type FieldInput struct {
 // FieldUpdateInput 更新字段入参（label/校验/选项/属性/默认值/排序/关系）。
 type FieldUpdateInput struct {
 	Label         string           `json:"label"`
-	LabelsJSON    map[string]any   `json:"labels_json"`
 	ValidateJSON  map[string]any   `json:"validate_json"`
 	OptionsJSON   []map[string]any `json:"options_json"`
 	PropsJSON     map[string]any   `json:"props_json"`
@@ -78,7 +76,6 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 		Field:         in.Field,
 		Type:          in.Type,
 		Label:         in.Label,
-		LabelsJSON:    in.LabelsJSON,
 		ValidateJSON:  in.ValidateJSON,
 		OptionsJSON:   in.OptionsJSON,
 		PropsJSON:     in.PropsJSON,
@@ -263,9 +260,6 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 			oldField.FormulaJSON, in.FormulaJSON, time.Now(),
 		)
 		f.Label = in.Label
-		if in.LabelsJSON != nil {
-			f.LabelsJSON = in.LabelsJSON
-		}
 		f.ValidateJSON = in.ValidateJSON
 		f.OptionsJSON = in.OptionsJSON
 		f.PropsJSON = in.PropsJSON
@@ -390,11 +384,6 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 			"sort":           f.Sort,
 			"update_uid":     uid,
 			"update_time":    time.Now(),
-		}
-		if in.LabelsJSON != nil {
-			if err := jsonbAssign(updates, "labels_json", f.LabelsJSON); err != nil {
-				return err
-			}
 		}
 		if err := jsonbAssign(updates, "validate_json", f.ValidateJSON); err != nil {
 			return err

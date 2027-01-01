@@ -50,7 +50,6 @@ type CreateInput struct {
 	AclMode    string
 	AclUIDJSON []int64
 	Remark     string
-	LabelsJSON map[string]any
 	IsSystem   bool
 }
 
@@ -94,7 +93,6 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 		AclMode:    in.AclMode,
 		AclUIDJSON: in.AclUIDJSON,
 		Remark:     in.Remark,
-		LabelsJSON: in.LabelsJSON,
 		IsSystem:   in.IsSystem,
 		Status:     model.EntityStatusDraft,
 		CreateUID:  uid,
@@ -125,13 +123,7 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 		if err := audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "name", "", e.Name, uid); err != nil {
 			return err
 		}
-		if err := audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "api_name", "", e.APIName, uid); err != nil {
-			return err
-		}
-		if len(e.LabelsJSON) > 0 {
-			return audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "labels_json", "", jsonFieldAuditValue(e.LabelsJSON), uid)
-		}
-		return nil
+		return audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "api_name", "", e.APIName, uid)
 	})
 	if err != nil {
 		return nil, err
@@ -232,11 +224,6 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 				return ErrEntityNotFound
 			}
 			return err
-		}
-		if in.LabelsJSON != nil && !sameJSONValue(current.LabelsJSON, saved.LabelsJSON) {
-			if err := audit.Record(tx, saved.TableName(), saved.ID, model.LogEventUpdate, "labels_json", jsonFieldAuditValue(current.LabelsJSON), jsonFieldAuditValue(saved.LabelsJSON), uid); err != nil {
-				return err
-			}
 		}
 		return nil
 	})

@@ -101,16 +101,3 @@ func optionSelectionChanged(before, after model.EntityField) bool {
 	}
 	return !sameJSONValue(selection(before), selection(after))
 }
-
-// 英文显示名是展示元数据，独立修改时无需重新检查业务值约束。
-func optionsWithoutTranslation(options model.JSONArray) model.JSONArray {
-	if options == nil {
-		return nil
-	}
-	result := make(model.JSONArray, len(options))
-	for index, option := range options {
-		result[index] = cloneMap(option)
-		delete(result[index], "label_en")
-	}
-	return result
-}

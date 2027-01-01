@@ -256,7 +256,7 @@ func buildFieldBatchPreview(db *gorm.DB, e *model.Entity, inputs []FieldInput) (
 // 负数临时标识用于将公共校验结果定位回原始行，不写入字段表。
 func previewFieldCandidate(input FieldInput, row int) model.EntityField {
 	return model.EntityField{
-		ID: -int64(row), Field: input.Field, Label: input.Label, Type: input.Type, LabelsJSON: input.LabelsJSON,
+		ID: -int64(row), Field: input.Field, Label: input.Label, Type: input.Type,
 		PropsJSON: input.PropsJSON, FormulaJSON: input.FormulaJSON, ValidateJSON: input.ValidateJSON,
 		DefaultSource: input.DefaultSource, OptionsJSON: input.OptionsJSON, Status: model.FieldStatusEnabled,
 	}
