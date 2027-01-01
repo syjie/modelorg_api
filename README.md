@@ -240,3 +240,12 @@ createdb -h /tmp/pg -p 5433 -U postgres modelorg
 ```
 
 然后以 `DB_HOST=/tmp/pg DB_PORT=5433 DB_USER=postgres DB_PASSWORD= DB_NAME=modelorg make run` 启动后端。
+
+### 实体设计自动翻译
+
+实体、字段、单选/多选/下拉选项的中文名称失焦后，前端自动填充英文名称，并为新建编码提供 snake_case 建议。实体描述、字段占位提示和帮助说明也支持翻译。已有译文可手动编辑。
+
+- 管理端接口 `POST /api/v1/admin/entity-translation`，需超级管理员登录，请求 `{"text":"设备巡检记录"}`，返回 `data: {"text":"Equipment Inspection Record","code":"equipment_inspection_record"}`。
+- 实体和字段的英文名称保存在 `labels_json.en`，实体英文描述保存在 `labels_json.remark_en`，字段英文提示和帮助分别保存在 `labels_json.placeholder_en`、`labels_json.help_en`，选项英文名称保存在 `options_json[].label_en`。
+- 常用词在前端即时匹配，其他词通过后端调用翻译服务。默认使用 [MyMemory](https://mymemory.translated.net/doc/spec.php)，存在免费额度限制；配置 `TRANSLATION_API_KEY` 可使用自己的密钥。设计文案会发送至配置的翻译服务。
+- 如使用私有部署的 [LibreTranslate](https://docs.libretranslate.com/)，配置 `TRANSLATION_PROVIDER=libretranslate`、`TRANSLATION_URL=http://localhost:5000/translate`，以及服务需要时的 `TRANSLATION_API_KEY`。配置 `TRANSLATION_URL=off` 可关闭远程翻译。翻译失败时仍可编辑和手填英文。

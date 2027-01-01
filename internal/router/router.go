@@ -40,6 +40,7 @@ func New(cfg *config.Config, db, ddlDB *gorm.DB) *gin.Engine {
 	admin := authed.Group("/admin")
 	admin.Use(middleware.SuperOnly())
 	{
+		admin.POST("/entity-translation", handler.EntityTranslation(cfg))
 		handler.RegisterEntityAdminRoutes(admin.Group("/entities"), db, ddlDB)
 		handler.RegisterEntityTemplateRoutes(admin, db)
 		handler.RegisterFlowAdminRoutes(admin.Group("/flows"), db)

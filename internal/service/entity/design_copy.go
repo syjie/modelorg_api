@@ -71,7 +71,10 @@ func cloneDesignForNewEntity(source *DesignSnapshot, entity *model.Entity, layou
 	copied.Entity = entity
 	copied.Entity.TitleField = source.Entity.TitleField
 	copied.Entity.Remark = source.Entity.Remark
-	copied.Entity.LabelsJSON = source.Entity.LabelsJSON
+	copied.Entity.LabelsJSON = cloneJSONObject(source.Entity.LabelsJSON)
+	if copied.Entity.Name != source.Entity.Name {
+		delete(copied.Entity.LabelsJSON, "en")
+	}
 	copied.Entity.FieldAclEnabled = false
 	copied.Entity.AclMode = model.AclModePrivate
 	copied.Entity.AclUIDJSON = nil

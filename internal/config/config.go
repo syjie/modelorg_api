@@ -24,6 +24,10 @@ type Config struct {
 	AdminPass      string
 	AttachmentDir  string
 	WorkerInterval int
+
+	TranslationURL      string
+	TranslationProvider string
+	TranslationAPIKey   string
 }
 
 // Load 从环境变量读取配置。
@@ -46,6 +50,10 @@ func Load() *Config {
 		AdminPass:      getEnv("ADMIN_PASSWORD", "admin123"),
 		AttachmentDir:  getEnv("ATTACHMENT_DIR", "./uploads"),
 		WorkerInterval: getEnvPositiveInt("WORKER_INTERVAL_SECONDS", 60),
+
+		TranslationURL:      getEnv("TRANSLATION_URL", "https://api.mymemory.translated.net/get"),
+		TranslationProvider: getEnv("TRANSLATION_PROVIDER", "mymemory"),
+		TranslationAPIKey:   os.Getenv("TRANSLATION_API_KEY"),
 	}
 }
 

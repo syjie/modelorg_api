@@ -179,7 +179,7 @@ func applyDesignSnapshot(tx *gorm.DB, uid int64, next *DesignSnapshot) error {
 		if field.ID >= 0 || field.Status == 0 {
 			continue
 		}
-		input := FieldInput{Field: field.Field, Type: field.Type, Label: field.Label, ValidateJSON: field.ValidateJSON, OptionsJSON: field.OptionsJSON,
+		input := FieldInput{Field: field.Field, Type: field.Type, Label: field.Label, LabelsJSON: field.LabelsJSON, ValidateJSON: field.ValidateJSON, OptionsJSON: field.OptionsJSON,
 			PropsJSON: field.PropsJSON, FormulaJSON: field.FormulaJSON, DefaultSource: field.DefaultSource, Sort: field.Sort,
 			Relation: designRelationInput(relationOf(next.Relations, field.ID))}
 		if input.Relation != nil {
@@ -211,7 +211,7 @@ func applyDesignSnapshot(tx *gorm.DB, uid int64, next *DesignSnapshot) error {
 				return err
 			}
 		}
-		if err := UpdateField(tx, nil, uid, old.ID, FieldUpdateInput{Label: field.Label, ValidateJSON: field.ValidateJSON, OptionsJSON: field.OptionsJSON,
+		if err := UpdateField(tx, nil, uid, old.ID, FieldUpdateInput{Label: field.Label, LabelsJSON: field.LabelsJSON, ValidateJSON: field.ValidateJSON, OptionsJSON: field.OptionsJSON,
 			PropsJSON: field.PropsJSON, FormulaJSON: field.FormulaJSON, DefaultSource: field.DefaultSource, Sort: field.Sort, Relation: designRelationInput(relation)}); err != nil {
 			return err
 		}
