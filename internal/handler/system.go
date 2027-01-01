@@ -45,6 +45,7 @@ func RegisterSystemAdminRoutes(admin *gin.RouterGroup, db *gorm.DB) {
 
 	admin.GET("/menus", SystemMenuAdminList(db))
 	admin.POST("/menus", SystemMenuCreate(db))
+	admin.PUT("/menus/sort", SystemMenuSort(db))
 	admin.PUT("/menus/:id", SystemMenuUpdate(db))
 	admin.DELETE("/menus/:id", SystemMenuDelete(db))
 
@@ -158,6 +159,11 @@ func systemErrCode(err error) int {
 		errors.Is(err, system.ErrDeptHasUsers),
 		errors.Is(err, system.ErrRoleBoundUsers),
 		errors.Is(err, system.ErrMenuHasChildren),
+		errors.Is(err, system.ErrMenuHasEntities),
+		errors.Is(err, system.ErrEntityMenuManaged),
+		errors.Is(err, system.ErrMenuOrderChanged),
+		errors.Is(err, system.ErrMenuButtonKeyExists),
+		errors.Is(err, system.ErrFixedFlowMenu),
 		errors.Is(err, system.ErrDeptParentCycle),
 		errors.Is(err, system.ErrMenuParentCycle):
 		return 409
@@ -176,11 +182,14 @@ func systemErrCode(err error) int {
 		errors.Is(err, system.ErrRoleCodeRequired),
 		errors.Is(err, system.ErrMenuTitleRequired),
 		errors.Is(err, system.ErrMenuParentNotFound),
+		errors.Is(err, system.ErrMenuHierarchy),
 		errors.Is(err, system.ErrMenuTargetTypeInvalid),
 		errors.Is(err, system.ErrMenuTargetRequired),
 		errors.Is(err, system.ErrMenuTargetNotAllowed),
 		errors.Is(err, system.ErrMenuPageUnknown),
 		errors.Is(err, system.ErrMenuTargetUnavailable),
+		errors.Is(err, system.ErrEntityMenuModuleRequired),
+		errors.Is(err, system.ErrFlowMenuModuleRequired),
 		errors.Is(err, system.ErrInvalidLogEvent),
 		errors.Is(err, system.ErrInvalidLogTime),
 		errors.Is(err, system.ErrInvalidLogTimeRange),
@@ -636,7 +645,7 @@ func SystemMenuCreate(db *gorm.DB) gin.HandlerFunc {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
-		dto, err := system.CreateMenu(db, systemActor(c), req)
+		dto, err := system.CreateAdminMenu(db, systemActor(c), req)
 		if err != nil {
 			systemErr(c, err)
 			return
@@ -658,12 +667,31 @@ func SystemMenuUpdate(db *gorm.DB) gin.HandlerFunc {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
-		dto, err := system.UpdateMenu(db, systemActor(c), id, req)
+		dto, err := system.UpdateAdminMenu(db, systemActor(c), id, req)
 		if err != nil {
 			systemErr(c, err)
 			return
 		}
 		response.OK(c, dto)
+	}
+}
+
+// SystemMenuSort 批量保存同级菜单排列顺序。
+func SystemMenuSort(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var req struct {
+			ParentID int64   `json:"parent_id"`
+			MenuIDs  []int64 `json:"menu_ids"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.Error(c, 400, "参数错误："+err.Error())
+			return
+		}
+		if err := system.ReorderMenus(db, systemActor(c), req.ParentID, req.MenuIDs); err != nil {
+			systemErr(c, err)
+			return
+		}
+		response.OK(c, gin.H{"parent_id": req.ParentID})
 	}
 }
 
@@ -675,7 +703,7 @@ func SystemMenuDelete(db *gorm.DB) gin.HandlerFunc {
 			response.Error(c, 400, err.Error())
 			return
 		}
-		if err := system.DeleteMenu(db, systemActor(c), id); err != nil {
+		if err := system.DeleteAdminMenu(db, systemActor(c), id); err != nil {
 			systemErr(c, err)
 			return
 		}

@@ -69,32 +69,54 @@ func EntityCreate(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		u := cur(c)
 		var req struct {
-			Name       string  `json:"name"`
-			APIName    string  `json:"api_name"`
-			TitleField string  `json:"title_field"`
-			AclMode    string  `json:"acl_mode"`
-			AclUIDJSON []int64 `json:"acl_uid_json"`
-			Remark     string  `json:"remark"`
-			IsSystem   bool    `json:"is_system"`
+			ModuleID    int64   `json:"module_id"`
+			DirectoryID int64   `json:"directory_id"`
+			MenuVisible *bool   `json:"menu_visible"`
+			Name        string  `json:"name"`
+			APIName     string  `json:"api_name"`
+			TitleField  string  `json:"title_field"`
+			AclMode     string  `json:"acl_mode"`
+			AclUIDJSON  []int64 `json:"acl_uid_json"`
+			Remark      string  `json:"remark"`
+			IsSystem    bool    `json:"is_system"`
 		}
 		if err := bindJSONUseNumber(c, &req); err != nil {
 			response.Error(c, 400, "参数错误："+err.Error())
 			return
 		}
 		e, err := entity.CreateEntity(db, u.UID, entity.CreateInput{
-			Name:       req.Name,
-			APIName:    req.APIName,
-			TitleField: req.TitleField,
-			AclMode:    req.AclMode,
-			AclUIDJSON: req.AclUIDJSON,
-			Remark:     req.Remark,
-			IsSystem:   req.IsSystem,
+			ModuleID:    req.ModuleID,
+			DirectoryID: req.DirectoryID,
+			MenuVisible: req.MenuVisible,
+			Name:        req.Name,
+			APIName:     req.APIName,
+			TitleField:  req.TitleField,
+			AclMode:     req.AclMode,
+			AclUIDJSON:  req.AclUIDJSON,
+			Remark:      req.Remark,
+			IsSystem:    req.IsSystem,
 		})
 		if err != nil {
 			entityErr(c, err)
 			return
 		}
 		response.OK(c, e)
+	}
+}
+
+// EntityNavigationUpdate 更新实体所属模块、目录及菜单显示状态。
+func EntityNavigationUpdate(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var input entity.NavigationInput
+		if err := bindJSONUseNumber(c, &input); err != nil {
+			entityErr(c, err)
+			return
+		}
+		if err := entity.UpdateEntityNavigation(db, cur(c).UID, pathID(c), input); err != nil {
+			entityErr(c, err)
+			return
+		}
+		response.OK(c, gin.H{"id": pathID(c)})
 	}
 }
 
@@ -113,7 +135,34 @@ func EntityList(db *gorm.DB) gin.HandlerFunc {
 			entityErr(c, err)
 			return
 		}
-		result, err := entity.ListEntities(db, page, limit, c.Query("keyword"), status, u.UID, roleIDs, u.IsSuper)
+		moduleID, err := systemQueryOptionalID(c, "module_id")
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		directoryID, err := systemQueryOptionalID(c, "directory_id")
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		entityID, err := systemQueryOptionalID(c, "entity_id")
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		result, err := entity.ListEntitiesByNavigation(db, page, limit, c.Query("keyword"), status, roleIDs, u.IsSuper, moduleID, directoryID, entityID)
+		if err != nil {
+			entityErr(c, err)
+			return
+		}
+		response.OK(c, result)
+	}
+}
+
+// EntityNavigationList 返回完整实体管理目录所需的实体节点。
+func EntityNavigationList(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		result, err := entity.ListEntityNavigation(db)
 		if err != nil {
 			entityErr(c, err)
 			return
@@ -614,11 +663,13 @@ func RegisterEntityAdminRoutes(admin *gin.RouterGroup, db, ddlDB *gorm.DB) {
 	registerEntityDraftRoutes(admin, db)
 	admin.POST("", EntityCreate(db))
 	admin.GET("", EntityList(db))
+	admin.GET("/navigation", EntityNavigationList(db))
 	admin.GET("/import-template", EntityDefinitionImportTemplate())
 	admin.POST("/import/preview", EntityDefinitionImportPreview(db))
 	admin.POST("/import", EntityDefinitionImport(db))
 	admin.GET("/:id", EntityDetail(db))
 	admin.PUT("/:id", EntityUpdate(db))
+	admin.PUT("/:id/navigation", EntityNavigationUpdate(db))
 	admin.GET("/:id/references", EntityReferences(db))
 	admin.POST("/:id/validate", EntityDesignValidate(db))
 	admin.POST("/:id/simulate", EntitySimulate(db))

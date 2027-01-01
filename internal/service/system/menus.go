@@ -25,6 +25,16 @@ var (
 	ErrMenuParentCycle = errors.New("菜单上级不能指向自身或后代")
 	// ErrMenuHasChildren 菜单存在子菜单，不能删除。
 	ErrMenuHasChildren = errors.New("菜单存在子菜单，不能删除")
+	// ErrMenuHasEntities 模块仍有实体，不能删除或改成普通菜单分组。
+	ErrMenuHasEntities = errors.New("模块下仍有实体，请先移动实体")
+	// ErrMenuHierarchy 菜单层级或上级类型不合法。
+	ErrMenuHierarchy = errors.New("菜单层级必须符合模块、目录、菜单、按钮的关系，目录可省略")
+	// ErrMenuButtonKeyExists 同一菜单下的按钮权限标识重复。
+	ErrMenuButtonKeyExists = errors.New("该菜单下已存在相同的按钮权限标识")
+	// ErrEntityMenuManaged 实体菜单由实体管理维护归属和显示。
+	ErrEntityMenuManaged = errors.New("请在实体管理中配置该实体的导航")
+	// ErrMenuOrderChanged 排序提交的同级菜单与当前数据不一致。
+	ErrMenuOrderChanged = errors.New("同级菜单已变化，请刷新后重新排序")
 	// ErrMenuTargetTypeInvalid 菜单目标类型不合法。
 	ErrMenuTargetTypeInvalid = errors.New("菜单目标类型不合法")
 	// ErrMenuTargetRequired 菜单目标不能为空。
@@ -33,12 +43,19 @@ var (
 	ErrMenuTargetNotAllowed = errors.New("菜单目标配置不合法")
 	// ErrMenuPageUnknown 内置页面标识不在允许集合内。
 	ErrMenuPageUnknown = errors.New("内置页面不存在")
-	// ErrMenuTargetUnavailable 菜单目标不存在或未发布。
-	ErrMenuTargetUnavailable = errors.New("菜单目标不存在或未发布")
+	// ErrMenuTargetUnavailable 菜单目标不存在或不可用。
+	ErrMenuTargetUnavailable = errors.New("菜单目标不存在或不可用")
+	// ErrEntityMenuModuleRequired 实体菜单必须隶属于一级业务模块。
+	ErrEntityMenuModuleRequired = errors.New("实体菜单必须选择所属模块")
+	// ErrFixedFlowMenu 流程内置入口只能通过显示开关控制。
+	ErrFixedFlowMenu = errors.New("流程是固定模块，请通过显示开关控制")
+	// ErrFlowMenuModuleRequired 流程菜单隶属于固定流程模块。
+	ErrFlowMenuModuleRequired = errors.New("流程菜单必须位于固定流程模块下")
 )
 
 var builtInMenuPagePaths = map[string]string{
 	model.MenuPageWorkbench: "/app",
+	model.MenuPageFlows:     "/app/flows",
 	model.MenuPageTasks:     "/app/tasks",
 	model.MenuPageMessages:  "/app/messages",
 	model.MenuPageSettings:  "/app/settings",
@@ -46,17 +63,18 @@ var builtInMenuPagePaths = map[string]string{
 
 // MenuDTO 菜单返回结构（树形）。
 type MenuDTO struct {
-	ID         int64     `json:"id"`
-	ParentID   int64     `json:"parent_id"`
-	Title      string    `json:"title"`
-	Path       string    `json:"path"`
-	TargetType string    `json:"target_type"`
-	TargetID   int64     `json:"target_id"`
-	TargetKey  string    `json:"target_key"`
-	Icon       string    `json:"icon"`
-	Sort       int       `json:"sort"`
-	Status     int       `json:"status"`
-	Children   []MenuDTO `json:"children,omitempty"`
+	ID            int64     `json:"id"`
+	ParentID      int64     `json:"parent_id"`
+	Title         string    `json:"title"`
+	Path          string    `json:"path"`
+	TargetType    string    `json:"target_type"`
+	IsEntityGroup bool      `json:"is_entity_group"`
+	TargetID      int64     `json:"target_id"`
+	TargetKey     string    `json:"target_key"`
+	Icon          string    `json:"icon"`
+	Sort          int       `json:"sort"`
+	Status        int       `json:"status"`
+	Children      []MenuDTO `json:"children,omitempty"`
 }
 
 // CreateMenuInput 新建菜单入参。
@@ -85,16 +103,17 @@ type UpdateMenuInput struct {
 
 func menuToDTO(m model.Menu) MenuDTO {
 	return MenuDTO{
-		ID:         m.ID,
-		ParentID:   m.ParentID,
-		Title:      m.Title,
-		Path:       m.Path,
-		TargetType: m.TargetType,
-		TargetID:   m.TargetID,
-		TargetKey:  m.TargetKey,
-		Icon:       m.Icon,
-		Sort:       m.Sort,
-		Status:     m.Status,
+		ID:            m.ID,
+		ParentID:      m.ParentID,
+		Title:         m.Title,
+		Path:          m.Path,
+		TargetType:    m.TargetType,
+		IsEntityGroup: m.IsEntityGroup,
+		TargetID:      m.TargetID,
+		TargetKey:     m.TargetKey,
+		Icon:          m.Icon,
+		Sort:          m.Sort,
+		Status:        m.Status,
 	}
 }
 
@@ -104,6 +123,14 @@ func DeriveMenuPath(targetType string, targetID int64, targetKey string) (string
 	case model.MenuTargetTypeGroup:
 		if targetID != 0 || targetKey != "" {
 			return "", ErrMenuTargetNotAllowed
+		}
+		return "", nil
+	case model.MenuTargetTypeButton:
+		if targetID != 0 || len([]rune(targetKey)) > 64 {
+			return "", ErrMenuTargetNotAllowed
+		}
+		if strings.TrimSpace(targetKey) == "" {
+			return "", ErrMenuTargetRequired
 		}
 		return "", nil
 	case model.MenuTargetTypePage:
@@ -149,13 +176,13 @@ func normalizeMenuTarget(db *gorm.DB, targetType string, targetID int64, targetK
 	switch targetType {
 	case model.MenuTargetTypeEntity:
 		var e model.Entity
-		if err := db.Select("id", "status", "is_system", "owner_entity_id").First(&e, targetID).Error; err != nil {
+		if err := db.Clauses(clause.Locking{Strength: "SHARE"}).Select("id", "status", "is_system", "owner_entity_id").First(&e, targetID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return "", 0, "", "", ErrMenuTargetUnavailable
 			}
 			return "", 0, "", "", err
 		}
-		if e.IsSystem || e.OwnerEntityID != nil || e.Status != model.EntityStatusPublished {
+		if e.IsSystem || e.OwnerEntityID != nil || (e.Status != model.EntityStatusPublished && e.Status != model.EntityStatusDraft && e.Status != model.EntityStatusOffline) {
 			return "", 0, "", "", ErrMenuTargetUnavailable
 		}
 	case model.MenuTargetTypeFlow:
@@ -179,6 +206,51 @@ func sortMenus(menus []model.Menu) {
 			return menus[i].Sort < menus[j].Sort
 		}
 		return menus[i].ID < menus[j].ID
+	})
+}
+
+// ReorderMenus 在同一事务内保存完整同级菜单顺序，不改变父级或绑定目标。
+func ReorderMenus(db *gorm.DB, actor Actor, parentID int64, ids []int64) error {
+	if err := requireSuper(actor); err != nil {
+		return err
+	}
+	if parentID < 0 || len(ids) == 0 {
+		return ErrMenuOrderChanged
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockMenuHierarchy(tx); err != nil {
+			return err
+		}
+		var siblings []model.Menu
+		if err := tx.Where("parent_id = ?", parentID).Find(&siblings).Error; err != nil {
+			return err
+		}
+		if len(siblings) != len(ids) {
+			return ErrMenuOrderChanged
+		}
+		byID := make(map[int64]model.Menu, len(siblings))
+		for _, menu := range siblings {
+			byID[menu.ID] = menu
+		}
+		for index, id := range ids {
+			menu, ok := byID[id]
+			if !ok {
+				return ErrMenuOrderChanged
+			}
+			delete(byID, id)
+			sortValue := index * 10
+			if menu.Sort == sortValue {
+				continue
+			}
+			oldSort := menu.Sort
+			if err := tx.Model(&menu).Update("sort", sortValue).Error; err != nil {
+				return err
+			}
+			if err := auditChangesTx(tx, menu.TableName(), id, actor.UID, []fieldChange{{Field: "sort", Old: strconv.Itoa(oldSort), New: strconv.Itoa(sortValue)}}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -279,20 +351,27 @@ func FilterAuthorizedMenus(all []model.Menu, grantedIDs []int64) []model.Menu {
 		if _, ok := granted[m.ID]; !ok {
 			continue
 		}
-		selected[m.ID] = struct{}{}
+		// 只有完整的启用祖先链才可显示菜单，停用模块会隐藏整棵子树。
+		chain := []int64{m.ID}
 		cur := m.ParentID
-		seen := make(map[int64]struct{})
+		seen := map[int64]struct{}{m.ID: {}}
 		for cur != 0 {
 			if _, ok := seen[cur]; ok {
 				break
 			}
-			seen[cur] = struct{}{}
 			parent, ok := byID[cur]
-			if !ok {
+			if !ok || parent.Status != statusEnabled {
 				break
 			}
-			selected[parent.ID] = struct{}{}
+			seen[cur] = struct{}{}
+			chain = append(chain, cur)
 			cur = parent.ParentID
+		}
+		if cur != 0 {
+			continue
+		}
+		for _, id := range chain {
+			selected[id] = struct{}{}
 		}
 	}
 	out := make([]model.Menu, 0, len(selected))
@@ -320,6 +399,9 @@ func FilterAvailableMenuTargets(menus []model.Menu, activeEntityIDs, activeFlowI
 				continue
 			}
 		case model.MenuTargetTypeGroup, model.MenuTargetTypePage:
+		case model.MenuTargetTypeButton:
+			// 按钮为管理端权限配置节点，不参与应用端导航树。
+			continue
 		default:
 			continue
 		}
@@ -438,6 +520,35 @@ func loadAllMenus(db *gorm.DB) ([]model.Menu, error) {
 	return menus, nil
 }
 
+// syncEntityMenuTitles 使用实体当前名称展示自动生成的导航入口。
+func syncEntityMenuTitles(db *gorm.DB, menus []model.Menu) error {
+	ids := make([]int64, 0)
+	for _, menu := range menus {
+		if menu.TargetType == model.MenuTargetTypeEntity {
+			ids = append(ids, menu.TargetID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var entities []model.Entity
+	if err := db.Select("id", "name").Where("id IN ?", ids).Find(&entities).Error; err != nil {
+		return err
+	}
+	names := make(map[int64]string, len(entities))
+	for _, entity := range entities {
+		names[entity.ID] = entity.Name
+	}
+	for i := range menus {
+		if menus[i].TargetType == model.MenuTargetTypeEntity {
+			if name, ok := names[menus[i].TargetID]; ok {
+				menus[i].Title = name
+			}
+		}
+	}
+	return nil
+}
+
 func loadUserGrantedMenuIDs(db *gorm.DB, uid int64) ([]int64, error) {
 	var roleIDs []int64
 	if err := db.Session(&gorm.Session{NewDB: true}).
@@ -470,6 +581,9 @@ func ListMenuTree(db *gorm.DB, actor Actor) ([]MenuDTO, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := syncEntityMenuTitles(db, available); err != nil {
+		return nil, err
+	}
 	if actor.IsSuper {
 		visibleIDs := make([]int64, 0, len(available))
 		for _, m := range available {
@@ -493,7 +607,149 @@ func ListAllMenuTree(db *gorm.DB, actor Actor) ([]MenuDTO, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := syncEntityMenuTitles(db, all); err != nil {
+		return nil, err
+	}
 	return BuildMenuTree(all), nil
+}
+
+// ValidateEntityMenuModule 确保实体所属模块为顶级业务模块。
+func ValidateEntityMenuModule(tx *gorm.DB, parentID int64) error {
+	if parentID <= 0 {
+		return ErrEntityMenuModuleRequired
+	}
+	if err := lockMenuHierarchy(tx); err != nil {
+		return err
+	}
+	var parent model.Menu
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&parent, parentID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrEntityMenuModuleRequired
+		}
+		return err
+	}
+	if parent.ParentID != 0 || parent.TargetType != model.MenuTargetTypeGroup || !parent.IsEntityGroup {
+		return ErrEntityMenuModuleRequired
+	}
+	return nil
+}
+
+// ValidateEntityMenuParent 确认目录属于指定业务模块，返回实际菜单上级。
+func ValidateEntityMenuParent(tx *gorm.DB, moduleID, directoryID int64) (int64, error) {
+	if err := ValidateEntityMenuModule(tx, moduleID); err != nil {
+		return 0, err
+	}
+	if directoryID == 0 {
+		return moduleID, nil
+	}
+	var directory model.Menu
+	if err := tx.First(&directory, directoryID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, ErrMenuHierarchy
+		}
+		return 0, err
+	}
+	if directory.ParentID != moduleID || directory.TargetType != model.MenuTargetTypeGroup {
+		return 0, ErrMenuHierarchy
+	}
+	return directory.ID, nil
+}
+
+// lockMenuHierarchy 串行化菜单结构变更，避免添加子菜单与移动分组并发破坏层级。
+func lockMenuHierarchy(tx *gorm.DB) error {
+	var menus []model.Menu
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Order("id asc").Find(&menus).Error
+}
+
+func isFixedFlowModule(menu model.Menu) bool {
+	return menu.ParentID == 0 && menu.TargetType == model.MenuTargetTypePage && menu.TargetKey == model.MenuPageFlows
+}
+
+func fixedFlowMenuID(menus []model.Menu) (int64, error) {
+	for _, menu := range menus {
+		if isFixedFlowModule(menu) {
+			return menu.ID, nil
+		}
+	}
+	return 0, ErrFlowMenuModuleRequired
+}
+
+// validateMenuPlacement 校验修改后的菜单及其子树，确保模块、目录、菜单、按钮关系合法。
+func validateMenuPlacement(all []model.Menu, candidate model.Menu) error {
+	byID := make(map[int64]model.Menu, len(all)+1)
+	children := make(map[int64][]model.Menu)
+	for _, menu := range all {
+		if menu.ID != candidate.ID {
+			byID[menu.ID] = menu
+			children[menu.ParentID] = append(children[menu.ParentID], menu)
+		}
+	}
+	byID[candidate.ID] = candidate
+	var validate func(model.Menu) error
+	validate = func(menu model.Menu) error {
+		placement := menu
+		if menu.TargetType == model.MenuTargetTypeButton {
+			parent, ok := byID[menu.ParentID]
+			if !ok || parent.ParentID == 0 || (parent.TargetType != model.MenuTargetTypePage && parent.TargetType != model.MenuTargetTypeEntity && parent.TargetType != model.MenuTargetTypeFlow) {
+				return ErrMenuHierarchy
+			}
+			for _, sibling := range children[menu.ParentID] {
+				if sibling.ID != menu.ID && sibling.TargetType == model.MenuTargetTypeButton && sibling.TargetKey == menu.TargetKey {
+					return ErrMenuButtonKeyExists
+				}
+			}
+			placement = parent
+		}
+		root := placement
+		if placement.ParentID != 0 {
+			parent, ok := byID[placement.ParentID]
+			if !ok {
+				return ErrMenuParentNotFound
+			}
+			root = parent
+			if parent.ParentID != 0 {
+				root, ok = byID[parent.ParentID]
+				if !ok || root.ParentID != 0 || parent.TargetType != model.MenuTargetTypeGroup || placement.TargetType == model.MenuTargetTypeGroup {
+					return ErrMenuHierarchy
+				}
+			}
+			if root.TargetType != model.MenuTargetTypeGroup && !isFixedFlowModule(root) {
+				return ErrMenuHierarchy
+			}
+		}
+		switch placement.TargetType {
+		case model.MenuTargetTypeEntity:
+			if placement.ParentID == 0 || !root.IsEntityGroup || root.TargetType != model.MenuTargetTypeGroup {
+				return ErrEntityMenuModuleRequired
+			}
+		case model.MenuTargetTypeFlow:
+			if placement.ParentID == 0 || !isFixedFlowModule(root) {
+				return ErrFlowMenuModuleRequired
+			}
+		}
+		for _, child := range children[menu.ID] {
+			if err := validate(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// 新建菜单尚无 ID，不能把顶级菜单误当成它的子节点。
+	if candidate.ID == 0 {
+		delete(children, 0)
+	}
+	return validate(candidate)
+}
+
+// CreateAdminMenu 在菜单管理中新建系统导航，实体入口由实体服务生成。
+func CreateAdminMenu(db *gorm.DB, actor Actor, in CreateMenuInput) (MenuDTO, error) {
+	if err := requireSuper(actor); err != nil {
+		return MenuDTO{}, err
+	}
+	if strings.EqualFold(strings.TrimSpace(in.TargetType), model.MenuTargetTypeEntity) {
+		return MenuDTO{}, ErrEntityMenuManaged
+	}
+	return CreateMenu(db, actor, in)
 }
 
 // CreateMenu 新建菜单（仅超管）。
@@ -518,6 +774,9 @@ func CreateMenu(db *gorm.DB, actor Actor, in CreateMenuInput) (MenuDTO, error) {
 	}
 	var dto MenuDTO
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockMenuHierarchy(tx); err != nil {
+			return err
+		}
 		all, err := loadAllMenus(tx)
 		if err != nil {
 			return err
@@ -531,21 +790,50 @@ func CreateMenu(db *gorm.DB, actor Actor, in CreateMenuInput) (MenuDTO, error) {
 		if err != nil {
 			return err
 		}
+		if targetType == model.MenuTargetTypePage && targetKey == model.MenuPageFlows {
+			return ErrFixedFlowMenu
+		}
+		if targetType == model.MenuTargetTypeFlow && in.ParentID == 0 {
+			in.ParentID, err = fixedFlowMenuID(all)
+			if err != nil {
+				return err
+			}
+		}
 		menu := model.Menu{
-			ParentID:   in.ParentID,
-			Title:      in.Title,
-			Path:       path,
-			TargetType: targetType,
-			TargetID:   targetID,
-			TargetKey:  targetKey,
-			Icon:       in.Icon,
-			Sort:       in.Sort,
-			Status:     status,
+			ParentID:      in.ParentID,
+			Title:         in.Title,
+			Path:          path,
+			TargetType:    targetType,
+			IsEntityGroup: targetType == model.MenuTargetTypeGroup && in.ParentID == 0,
+			TargetID:      targetID,
+			TargetKey:     targetKey,
+			Icon:          in.Icon,
+			Sort:          in.Sort,
+			Status:        status,
+		}
+		if err := validateMenuPlacement(all, menu); err != nil {
+			return err
 		}
 		if err := tx.Create(&menu).Error; err != nil {
 			return err
 		}
+		// GORM 会在创建时为零值应用模型默认值。
+		if status != menu.Status {
+			if err := tx.Model(&menu).Update("status", status).Error; err != nil {
+				return err
+			}
+			menu.Status = status
+		}
 		if err := auditAddTx(tx, model.Menu{}.TableName(), menu.ID, actor.UID, "record", menu.Title); err != nil {
+			return err
+		}
+		if err := auditAddTx(tx, model.Menu{}.TableName(), menu.ID, actor.UID, "parent_id", strconv.FormatInt(menu.ParentID, 10)); err != nil {
+			return err
+		}
+		if err := auditAddTx(tx, model.Menu{}.TableName(), menu.ID, actor.UID, "status", strconv.Itoa(menu.Status)); err != nil {
+			return err
+		}
+		if err := auditAddTx(tx, model.Menu{}.TableName(), menu.ID, actor.UID, "is_entity_group", strconv.FormatBool(menu.IsEntityGroup)); err != nil {
 			return err
 		}
 		if err := auditAddTx(tx, model.Menu{}.TableName(), menu.ID, actor.UID, "target_type", menu.TargetType); err != nil {
@@ -575,6 +863,15 @@ func CreateMenu(db *gorm.DB, actor Actor, in CreateMenuInput) (MenuDTO, error) {
 
 // UpdateMenu 更新菜单（仅超管；父级不能指向自身或后代）。
 func UpdateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO, error) {
+	return updateMenu(db, actor, id, in, false)
+}
+
+// UpdateAdminMenu 在菜单管理中更新菜单，实体入口只能切换显示状态。
+func UpdateAdminMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO, error) {
+	return updateMenu(db, actor, id, in, true)
+}
+
+func updateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput, admin bool) (MenuDTO, error) {
 	if err := requireSuper(actor); err != nil {
 		return MenuDTO{}, err
 	}
@@ -604,12 +901,25 @@ func UpdateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO
 	}
 	var dto MenuDTO
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if in.ParentID != nil || in.TargetType != nil || in.TargetID != nil || in.TargetKey != nil {
+			if err := lockMenuHierarchy(tx); err != nil {
+				return err
+			}
+		}
 		var menu model.Menu
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&menu, id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrMenuNotFound
 			}
 			return err
+		}
+		if admin {
+			if in.TargetType != nil && strings.EqualFold(strings.TrimSpace(*in.TargetType), model.MenuTargetTypeEntity) {
+				return ErrEntityMenuManaged
+			}
+			if menu.TargetType == model.MenuTargetTypeEntity && (in.ParentID != nil || in.Title != nil || in.TargetType != nil || in.TargetID != nil || in.TargetKey != nil || in.Icon != nil || in.Sort != nil) {
+				return ErrEntityMenuManaged
+			}
 		}
 		all, err := loadAllMenus(tx)
 		if err != nil {
@@ -628,12 +938,12 @@ func UpdateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO
 		}
 		if in.TargetID != nil {
 			effID = *in.TargetID
-		} else if effType != menu.TargetType && (effType == model.MenuTargetTypeGroup || effType == model.MenuTargetTypePage) {
+		} else if effType != menu.TargetType && (effType == model.MenuTargetTypeGroup || effType == model.MenuTargetTypePage || effType == model.MenuTargetTypeButton) {
 			effID = 0
 		}
 		if in.TargetKey != nil {
 			effKey = strings.TrimSpace(*in.TargetKey)
-		} else if effType != menu.TargetType && (effType == model.MenuTargetTypeGroup || effType == model.MenuTargetTypeEntity || effType == model.MenuTargetTypeFlow) {
+		} else if effType != menu.TargetType {
 			effKey = ""
 		}
 		targetChanged := effType != menu.TargetType || effID != menu.TargetID || effKey != menu.TargetKey
@@ -641,15 +951,62 @@ func UpdateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO
 		if err != nil {
 			return err
 		}
+		parentID := menu.ParentID
+		if in.ParentID != nil {
+			parentID = *in.ParentID
+		}
+		if menu.TargetType == model.MenuTargetTypePage && menu.TargetKey == model.MenuPageFlows {
+			if targetChanged || parentID != 0 {
+				return ErrFixedFlowMenu
+			}
+		} else if newType == model.MenuTargetTypePage && newKey == model.MenuPageFlows {
+			return ErrFixedFlowMenu
+		}
+		if newType == model.MenuTargetTypeFlow && parentID == 0 {
+			parentID, err = fixedFlowMenuID(all)
+			if err != nil {
+				return err
+			}
+			if err := ValidateMenuParent(all, menu.ID, parentID); err != nil {
+				return err
+			}
+		}
+		if menu.TargetType == model.MenuTargetTypeGroup && menu.ParentID == 0 && (newType != model.MenuTargetTypeGroup || parentID != 0) {
+			var assigned int64
+			if err := tx.Model(&model.Entity{}).Where("module_id = ?", menu.ID).Count(&assigned).Error; err != nil {
+				return err
+			}
+			if assigned > 0 {
+				return ErrMenuHasEntities
+			}
+
+		}
 		updates := map[string]any{}
 		changes := make([]fieldChange, 0, 10)
-		if in.ParentID != nil && *in.ParentID != menu.ParentID {
-			updates["parent_id"] = *in.ParentID
+		if parentID != menu.ParentID {
+			updates["parent_id"] = parentID
 			changes = append(changes, fieldChange{
 				Field: "parent_id",
 				Old:   strconv.FormatInt(menu.ParentID, 10),
-				New:   strconv.FormatInt(*in.ParentID, 10),
+				New:   strconv.FormatInt(parentID, 10),
 			})
+		}
+		isEntityGroup := menu.IsEntityGroup
+		if newType != model.MenuTargetTypeGroup || parentID != 0 {
+			isEntityGroup = false
+		} else if menu.TargetType != model.MenuTargetTypeGroup || menu.ParentID != 0 {
+			isEntityGroup = true
+		}
+		if targetChanged || parentID != menu.ParentID {
+			candidate := menu
+			candidate.ParentID, candidate.TargetType, candidate.TargetKey, candidate.IsEntityGroup = parentID, newType, newKey, isEntityGroup
+			if err := validateMenuPlacement(all, candidate); err != nil {
+				return err
+			}
+		}
+		if isEntityGroup != menu.IsEntityGroup {
+			updates["is_entity_group"] = isEntityGroup
+			changes = append(changes, fieldChange{Field: "is_entity_group", Old: strconv.FormatBool(menu.IsEntityGroup), New: strconv.FormatBool(isEntityGroup)})
 		}
 		if title != nil && *title != menu.Title {
 			updates["title"] = *title
@@ -718,6 +1075,15 @@ func UpdateMenu(db *gorm.DB, actor Actor, id int64, in UpdateMenuInput) (MenuDTO
 
 // DeleteMenu 删除菜单（仅超管；存在子菜单时禁止删除）。
 func DeleteMenu(db *gorm.DB, actor Actor, id int64) error {
+	return deleteMenu(db, actor, id, false)
+}
+
+// DeleteAdminMenu 删除系统菜单，实体入口随实体生命周期维护。
+func DeleteAdminMenu(db *gorm.DB, actor Actor, id int64) error {
+	return deleteMenu(db, actor, id, true)
+}
+
+func deleteMenu(db *gorm.DB, actor Actor, id int64, admin bool) error {
 	if err := requireSuper(actor); err != nil {
 		return err
 	}
@@ -725,12 +1091,30 @@ func DeleteMenu(db *gorm.DB, actor Actor, id int64) error {
 		return ErrMenuNotFound
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockMenuHierarchy(tx); err != nil {
+			return err
+		}
 		var menu model.Menu
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&menu, id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrMenuNotFound
 			}
 			return err
+		}
+		if admin && menu.TargetType == model.MenuTargetTypeEntity {
+			return ErrEntityMenuManaged
+		}
+		if menu.TargetType == model.MenuTargetTypePage && menu.TargetKey == model.MenuPageFlows {
+			return ErrFixedFlowMenu
+		}
+		if menu.TargetType == model.MenuTargetTypeGroup && menu.ParentID == 0 {
+			var assigned int64
+			if err := tx.Model(&model.Entity{}).Where("module_id = ?", id).Count(&assigned).Error; err != nil {
+				return err
+			}
+			if assigned > 0 {
+				return ErrMenuHasEntities
+			}
 		}
 		var childCount int64
 		if err := tx.Model(&model.Menu{}).Where("parent_id = ?", id).Count(&childCount).Error; err != nil {

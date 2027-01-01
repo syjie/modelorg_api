@@ -74,10 +74,10 @@ func TestFilterAuthorizedMenus(t *testing.T) {
 		}
 	}
 
-	// 停用父级下的启用子菜单被授权时，补齐父级闭包。
+	// 停用父级下的启用子菜单也不可见。
 	closure := FilterAuthorizedMenus(all, []int64{5})
-	if len(closure) != 2 || closure[0].ID != 4 || closure[1].ID != 5 {
-		t.Fatalf("parent closure = %#v, want ids [4 5]", closure)
+	if len(closure) != 0 {
+		t.Fatalf("disabled parent closure = %#v, want empty", closure)
 	}
 
 	// 仅授权停用菜单不得返回。
@@ -161,11 +161,15 @@ func TestDeriveMenuPath(t *testing.T) {
 	}{
 		{name: "group", targetType: model.MenuTargetTypeGroup, wantPath: ""},
 		{name: "workbench page", targetType: model.MenuTargetTypePage, targetKey: model.MenuPageWorkbench, wantPath: "/app"},
+		{name: "fixed flows page", targetType: model.MenuTargetTypePage, targetKey: model.MenuPageFlows, wantPath: "/app/flows"},
 		{name: "tasks page", targetType: model.MenuTargetTypePage, targetKey: model.MenuPageTasks, wantPath: "/app/tasks"},
 		{name: "messages page", targetType: model.MenuTargetTypePage, targetKey: model.MenuPageMessages, wantPath: "/app/messages"},
 		{name: "settings page", targetType: model.MenuTargetTypePage, targetKey: model.MenuPageSettings, wantPath: "/app/settings"},
 		{name: "entity", targetType: model.MenuTargetTypeEntity, targetID: 12, wantPath: "/app/entities/12"},
 		{name: "flow", targetType: model.MenuTargetTypeFlow, targetID: 34, wantPath: "/app/flows/34/start"},
+		{name: "button", targetType: model.MenuTargetTypeButton, targetKey: "create", wantPath: ""},
+		{name: "button without key", targetType: model.MenuTargetTypeButton, wantErr: ErrMenuTargetRequired},
+		{name: "button with target id", targetType: model.MenuTargetTypeButton, targetID: 1, targetKey: "create", wantErr: ErrMenuTargetNotAllowed},
 		{name: "group with target", targetType: model.MenuTargetTypeGroup, targetID: 1, wantErr: ErrMenuTargetNotAllowed},
 		{name: "unknown page", targetType: model.MenuTargetTypePage, targetKey: "unknown", wantErr: ErrMenuPageUnknown},
 		{name: "page with id", targetType: model.MenuTargetTypePage, targetID: 1, targetKey: model.MenuPageTasks, wantErr: ErrMenuTargetNotAllowed},
@@ -187,6 +191,37 @@ func TestDeriveMenuPath(t *testing.T) {
 	}
 }
 
+func TestFourLevelMenuPlacement(t *testing.T) {
+	module := model.Menu{ID: 1, TargetType: model.MenuTargetTypeGroup, IsEntityGroup: true}
+	directory := model.Menu{ID: 2, ParentID: 1, TargetType: model.MenuTargetTypeGroup}
+	menu := model.Menu{ID: 3, ParentID: 2, TargetType: model.MenuTargetTypeEntity, TargetID: 10}
+	button := model.Menu{ID: 4, ParentID: 3, TargetType: model.MenuTargetTypeButton, TargetKey: "create"}
+	all := []model.Menu{module, directory, menu, button}
+	for _, candidate := range all {
+		if err := validateMenuPlacement(all, candidate); err != nil {
+			t.Fatalf("valid placement %d: %v", candidate.ID, err)
+		}
+	}
+	menu.ParentID = module.ID
+	if err := validateMenuPlacement(all, menu); err != nil {
+		t.Fatalf("menu without directory: %v", err)
+	}
+	for _, parentID := range []int64{0, module.ID, directory.ID, button.ID} {
+		candidate := model.Menu{ParentID: parentID, TargetType: model.MenuTargetTypeButton, TargetKey: "edit"}
+		if err := validateMenuPlacement(all, candidate); !errors.Is(err, ErrMenuHierarchy) {
+			t.Fatalf("button parent %d: %v", parentID, err)
+		}
+	}
+	duplicate := model.Menu{ParentID: menu.ID, TargetType: model.MenuTargetTypeButton, TargetKey: button.TargetKey}
+	if err := validateMenuPlacement(all, duplicate); !errors.Is(err, ErrMenuButtonKeyExists) {
+		t.Fatalf("duplicate button key: %v", err)
+	}
+	menu.TargetType = model.MenuTargetTypeGroup
+	if err := validateMenuPlacement(all, menu); !errors.Is(err, ErrMenuHierarchy) {
+		t.Fatalf("directory with button child: %v", err)
+	}
+}
+
 func TestFilterAvailableMenuTargets(t *testing.T) {
 	menus := []model.Menu{
 		{ID: 1, ParentID: 0, Title: "工作台", TargetType: model.MenuTargetTypePage, TargetKey: model.MenuPageWorkbench, Path: "/app", Status: 1},
@@ -195,6 +230,7 @@ func TestFilterAvailableMenuTargets(t *testing.T) {
 		{ID: 4, ParentID: 2, Title: "下架实体", TargetType: model.MenuTargetTypeEntity, TargetID: 12, Path: "/app/entities/12", Status: 1},
 		{ID: 5, ParentID: 2, Title: "可用流程", TargetType: model.MenuTargetTypeFlow, TargetID: 21, Path: "/app/flows/21/start", Status: 1},
 		{ID: 6, ParentID: 2, Title: "下架流程", TargetType: model.MenuTargetTypeFlow, TargetID: 22, Path: "/app/flows/22/start", Status: 1},
+		{ID: 7, ParentID: 3, Title: "新增", TargetType: model.MenuTargetTypeButton, TargetKey: "create", Status: 1},
 	}
 	got := FilterAvailableMenuTargets(menus,
 		map[int64]struct{}{11: {}},

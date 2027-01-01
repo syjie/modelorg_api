@@ -247,5 +247,6 @@ createdb -h /tmp/pg -p 5433 -U postgres modelorg
 
 - 管理端接口 `POST /api/v1/admin/entity-translation`，需超级管理员登录。请求 `{"text":"设备巡检记录"}`，返回 `data: {"code":"equipment_inspection_record"}`。
 - 实体、字段及选项直接使用已有的 `api_name`、`field`、`options_json[].value` 保存编码。
-- 常用词在前端即时匹配，其他词通过后端调用翻译服务。默认使用 [MyMemory](https://mymemory.translated.net/doc/spec.php)，存在免费额度限制。配置 `TRANSLATION_API_KEY` 可使用自己的密钥。设计名称会发送至配置的翻译服务。
-- 如使用私有部署的 [LibreTranslate](https://docs.libretranslate.com/)，配置 `TRANSLATION_PROVIDER=libretranslate`、`TRANSLATION_URL=http://localhost:5000/translate`，以及服务需要时的 `TRANSLATION_API_KEY`。配置 `TRANSLATION_URL=off` 可关闭远程翻译。翻译失败时仍可手填编码。
+- 常用词在前端即时匹配，未知中文名称失焦后才请求后端；同一文本复用成功的翻译结果。后端默认依次尝试 [Index-Translate 官方免费 API](https://github.com/bilibili/Index-Translate)、[慕名 API 的 QQ 翻译与有道翻译](https://xiaoapi.cn/detail/37)、[MyMemory](https://mymemory.translated.net/doc/spec.php)。遇到限额、超时、服务错误或无效译文时自动尝试下一接口，取得有效编码即返回，总超时 12 秒。收到限流响应的接口暂时跳过一分钟。公开接口无需密钥，但可能受额度及可用性限制。
+- 可选的官方接口包括 [Azure Translator F0](https://azure.microsoft.com/pricing/details/translator/) 和 [DeepL 免费 API](https://developers.deepl.com/docs/getting-started/quickstart)。分别配置 `TRANSLATION_AZURE_API_KEY`（区域资源同时配置 `TRANSLATION_AZURE_REGION`）和 `TRANSLATION_DEEPL_API_KEY` 后，程序自动在首选接口失败时优先尝试已配置的官方接口，再尝试公共备用接口。
+- 设计名称会发送至依次尝试的翻译服务。配置 `TRANSLATION_API_KEY` 可使用首选服务的密钥。使用私有部署的 [LibreTranslate](https://docs.libretranslate.com/) 时，配置 `TRANSLATION_PROVIDER=libretranslate`、`TRANSLATION_URL=http://localhost:5000/translate`，以及服务需要的密钥。自定义首选服务可显式配置 `TRANSLATION_FALLBACKS`（逗号分隔的 `provider=URL`，支持 `index-translate`、`xiaoapi-qqfy`、`xiaoapi-youdao`、`mymemory`、`lingva`、`libretranslate`；Lingva 地址以 `/api/v1` 结尾）。设为 `off` 关闭备用接口，设置 `TRANSLATION_URL=off` 关闭整个远程翻译。全部服务失败时仍可手填编码。

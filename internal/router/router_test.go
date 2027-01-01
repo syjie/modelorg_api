@@ -26,6 +26,7 @@ func TestNewRegistersAppAdminAndLegacyRoutes(t *testing.T) {
 		"POST /api/v1/flow/definitions/:id/instances",
 		"GET /api/v1/flow/instances",
 		"GET /api/v1/admin/entities",
+		"GET /api/v1/admin/entities/navigation",
 		"POST /api/v1/admin/entities",
 		"GET /api/v1/admin/entities/import-template",
 		"POST /api/v1/admin/entities/import/preview",

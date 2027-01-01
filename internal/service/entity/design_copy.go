@@ -24,6 +24,7 @@ func CopySavedDesign(db *gorm.DB, sourceID, uid int64, super bool, name, apiName
 		if err != nil {
 			return err
 		}
+		moduleID := source.Entity.ModuleID
 		if draft, err := GetDesignDraft(tx, sourceID); err != nil {
 			return err
 		} else if draft != nil {
@@ -32,7 +33,8 @@ func CopySavedDesign(db *gorm.DB, sourceID, uid int64, super bool, name, apiName
 				return err
 			}
 		}
-		result, err = CreateEntity(tx, uid, CreateInput{Name: name, APIName: apiName, AclMode: model.AclModePrivate})
+		menuVisible := false
+		result, err = CreateEntity(tx, uid, CreateInput{Name: name, APIName: apiName, AclMode: model.AclModePrivate, ModuleID: moduleID, MenuVisible: &menuVisible})
 		if err != nil {
 			return err
 		}

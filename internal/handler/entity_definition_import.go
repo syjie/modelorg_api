@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"modelorg-api/internal/pkg/response"
@@ -72,7 +73,25 @@ func EntityDefinitionImport(db *gorm.DB) gin.HandlerFunc {
 			}
 			edits = parsed
 		}
-		result, err := entity.ImportDefinition(db, u.UID, filename, src, edits)
+		var moduleID int64
+		if raw := c.PostForm("module_id"); raw != "" {
+			var err error
+			moduleID, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || moduleID < 0 {
+				response.Error(c, 400, "分组 ID 不合法")
+				return
+			}
+		}
+		var directoryID int64
+		if raw := c.PostForm("directory_id"); raw != "" {
+			var err error
+			directoryID, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || directoryID < 0 {
+				response.Error(c, 400, "目录 ID 不合法")
+				return
+			}
+		}
+		result, err := entity.ImportDefinitionInDirectory(db, u.UID, filename, src, edits, moduleID, directoryID)
 		if err != nil {
 			entityErr(c, err)
 			return

@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/service/system"
 )
 
 // EnableEntity 恢复最后一个发布版本，保留未发布草稿。
@@ -50,7 +52,7 @@ func DeleteInitialDesign(db *gorm.DB, uid, id, expected int64) error {
 			return err
 		}
 		var current model.Entity
-		if err := tx.First(&current, id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, id).Error; err != nil {
 			return err
 		}
 		if current.Status != model.EntityStatusDraft || current.Version != 0 || current.PublishedVersionID != nil || current.IsSystem || current.OwnerEntityID != nil {
@@ -137,6 +139,25 @@ func DeleteInitialDesign(db *gorm.DB, uid, id, expected int64) error {
 		}
 		for _, owned := range []any{&model.EntityDesignDraft{}, &model.EntityFieldAcl{}, &model.EntityAcl{}, &model.EntityUniqueRule{}, &model.EntityRule{}, &model.EntityLayout{}, &model.EntityRelation{}, &model.EntityField{}} {
 			if err := tx.Where("entity_id = ?", id).Delete(owned).Error; err != nil {
+				return err
+			}
+		}
+		var menus []model.Menu
+		if err := tx.Where("target_type = ? AND target_id = ?", model.MenuTargetTypeEntity, id).Find(&menus).Error; err != nil {
+			return err
+		}
+		actor := system.Actor{UID: uid, IsSuper: true}
+		for _, menu := range menus {
+			var buttons []model.Menu
+			if err := tx.Where("parent_id = ? AND target_type = ?", menu.ID, model.MenuTargetTypeButton).Find(&buttons).Error; err != nil {
+				return err
+			}
+			for _, button := range buttons {
+				if err := system.DeleteMenu(tx, actor, button.ID); err != nil {
+					return err
+				}
+			}
+			if err := system.DeleteMenu(tx, actor, menu.ID); err != nil {
 				return err
 			}
 		}

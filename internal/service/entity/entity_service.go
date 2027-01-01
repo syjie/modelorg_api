@@ -13,6 +13,7 @@ import (
 	"modelorg-api/internal/design"
 	"modelorg-api/internal/model"
 	"modelorg-api/internal/rules"
+	"modelorg-api/internal/service/system"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -44,13 +45,16 @@ const (
 
 // CreateInput 创建实体入参。
 type CreateInput struct {
-	Name       string
-	APIName    string
-	TitleField string
-	AclMode    string
-	AclUIDJSON []int64
-	Remark     string
-	IsSystem   bool
+	ModuleID    int64
+	DirectoryID int64
+	MenuVisible *bool
+	Name        string
+	APIName     string
+	TitleField  string
+	AclMode     string
+	AclUIDJSON  []int64
+	Remark      string
+	IsSystem    bool
 }
 
 // CreateEntity 创建实体（草稿态）。
@@ -88,6 +92,7 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 
 	e := &model.Entity{
 		Name:       in.Name,
+		ModuleID:   in.ModuleID,
 		APIName:    in.APIName,
 		TitleField: in.TitleField,
 		AclMode:    in.AclMode,
@@ -110,6 +115,17 @@ func CreateEntity(db *gorm.DB, uid int64, in CreateInput) (*model.Entity, error)
 		}
 		if err := tx.Create(e).Error; err != nil {
 			return err
+		}
+		if in.ModuleID != 0 {
+			visible := in.MenuVisible == nil || *in.MenuVisible
+			if err := createModuleMenu(tx, uid, e, in.DirectoryID, visible); err != nil {
+				return err
+			}
+			if err := audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "module_id", "", fmt.Sprint(e.ModuleID), uid); err != nil {
+				return err
+			}
+		} else if in.DirectoryID != 0 || (in.MenuVisible != nil && *in.MenuVisible) {
+			return system.ErrEntityMenuModuleRequired
 		}
 		// 默认布局（new/detail/list 各一），字段设计后前端可覆盖
 		layouts := []model.EntityLayout{
@@ -236,6 +252,9 @@ func UpdateEntity(db *gorm.DB, uid, entityID int64, in UpdateInput) (*model.Enti
 // EntityListItem 实体列表行（含字段数）。
 type EntityListItem struct {
 	model.Entity
+	MenuID                int64  `json:"menu_id"`
+	DirectoryID           int64  `json:"directory_id"`
+	MenuVisible           bool   `json:"menu_visible"`
 	FieldCount            int64  `json:"field_count"`
 	HasUnpublishedChanges bool   `json:"has_unpublished_changes"`
 	CreatorName           string `json:"creator_name"`
@@ -250,19 +269,40 @@ type EntityPage struct {
 
 // ListEntities 实体列表（排除流程私有实体；非超管按 ACL 过滤可见性）。
 func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid int64, roleIDs []int64, isSuper bool) (EntityPage, error) {
+	return ListEntitiesByModule(db, page, limit, keyword, status, uid, roleIDs, isSuper, nil)
+}
+
+// ListEntitiesByModule 按业务模块筛选实体；0 表示未归属模块，nil 表示全部。
+func ListEntitiesByModule(db *gorm.DB, page, limit int, keyword string, status int, uid int64, roleIDs []int64, isSuper bool, moduleID *int64) (EntityPage, error) {
+	return ListEntitiesByDirectory(db, page, limit, keyword, status, uid, roleIDs, isSuper, moduleID, nil)
+}
+
+// ListEntitiesByDirectory 按所属模块和目录筛选实体；nil 目录表示不过滤目录。
+func ListEntitiesByDirectory(db *gorm.DB, page, limit int, keyword string, status int, uid int64, roleIDs []int64, isSuper bool, moduleID, directoryID *int64) (EntityPage, error) {
+	return ListEntitiesByNavigation(db, page, limit, keyword, status, roleIDs, isSuper, moduleID, directoryID, nil)
+}
+
+// ListEntitiesByNavigation 支持在模块、目录及具体实体节点上分页查询。
+func ListEntitiesByNavigation(db *gorm.DB, page, limit int, keyword string, status int, roleIDs []int64, isSuper bool, moduleID, directoryID, entityID *int64) (EntityPage, error) {
 	if page < 1 {
 		page = 1
 	}
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
-	query := db.Table("ya_entity").Where("is_system = false AND owner_entity_id IS NULL")
+	query := managedEntityQuery(db)
+	if moduleID != nil {
+		query = query.Where("ya_entity.module_id = ?", *moduleID)
+	}
+	if entityID != nil {
+		query = query.Where("ya_entity.id = ?", *entityID)
+	}
 	if keyword != "" {
 		kw := "%" + keyword + "%"
-		query = query.Where("(name LIKE ? OR api_name LIKE ? OR remark LIKE ?)", kw, kw, kw)
+		query = query.Where("(ya_entity.name LIKE ? OR ya_entity.api_name LIKE ? OR ya_entity.remark LIKE ?)", kw, kw, kw)
 	}
 	if status >= 0 {
-		query = query.Where("status = ?", status)
+		query = query.Where("ya_entity.status = ?", status)
 	}
 	if !isSuper {
 		query = query.Where(`(
@@ -271,13 +311,19 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 		)`, roleIDs)
 	}
 
+	rowsQuery := withEntityNavigation(db, query.Session(&gorm.Session{}))
+	if directoryID != nil {
+		rowsQuery = rowsQuery.Where("COALESCE(nav_directory.id, 0) = ?", *directoryID)
+		query = rowsQuery
+	}
 	result := EntityPage{List: make([]EntityListItem, 0)}
-	if err := query.Count(&result.Total).Error; err != nil {
+	if err := query.Session(&gorm.Session{}).Count(&result.Total).Error; err != nil {
 		return result, err
 	}
-	rows := query.
-		Select("ya_entity.*, (SELECT COUNT(*) FROM ya_entity_field f WHERE f.entity_id = ya_entity.id) AS field_count").
-		Order("id asc").
+	rows := rowsQuery.
+		Joins("LEFT JOIN ya_menu AS nav_module ON nav_module.id = ya_entity.module_id").
+		Select("ya_entity.*, COALESCE(nav.id, 0) AS menu_id, COALESCE(nav_directory.id, 0) AS directory_id, (SELECT COUNT(*) FROM ya_entity_field f WHERE f.entity_id = ya_entity.id) AS field_count").
+		Order(entityNavigationOrder).
 		Offset((page - 1) * limit).
 		Limit(limit).
 		Scan(&result.List)
@@ -288,6 +334,17 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 		ids := make([]int64, 0, len(result.List))
 		for _, item := range result.List {
 			ids = append(ids, item.ID)
+		}
+		var menus []model.Menu
+		if err := db.Select("target_id").Where("target_type = ? AND target_id IN ? AND status = ?", model.MenuTargetTypeEntity, ids, 1).Find(&menus).Error; err != nil {
+			return result, err
+		}
+		visible := make(map[int64]bool, len(menus))
+		for _, menu := range menus {
+			visible[menu.TargetID] = true
+		}
+		for i := range result.List {
+			result.List[i].MenuVisible = visible[result.List[i].ID]
 		}
 		var drafts []model.EntityDesignDraft
 		if err := db.Select("entity_id", "source", "update_uid", "update_time", "design_json").Where("entity_id IN ? AND source <> ?", ids, "online").Find(&drafts).Error; err != nil {
@@ -318,6 +375,23 @@ func ListEntities(db *gorm.DB, page, limit int, keyword string, status int, uid 
 		return result, err
 	}
 	return result, nil
+}
+
+func managedEntityQuery(db *gorm.DB) *gorm.DB {
+	return db.Model(&model.Entity{}).Where("ya_entity.is_system = false AND ya_entity.owner_entity_id IS NULL")
+}
+
+const entityNavigationOrder = "nav_module.sort asc NULLS LAST, ya_entity.module_id asc, COALESCE(nav_directory.sort, nav.sort) asc NULLS LAST, COALESCE(nav_directory.id, nav.id) asc NULLS LAST, nav.sort asc NULLS LAST, nav.id asc NULLS LAST, ya_entity.id asc"
+
+// withEntityNavigation 选择实体所属模块内的实际导航记录，包括隐藏菜单。
+func withEntityNavigation(db, query *gorm.DB) *gorm.DB {
+	directories := db.Model(&model.Menu{}).Select("id").Where("target_type = ? AND parent_id = ya_entity.module_id", model.MenuTargetTypeGroup)
+	navigation := db.Model(&model.Menu{}).Select("id, parent_id, sort").
+		Where("target_type = ? AND target_id = ya_entity.id AND ya_entity.module_id > 0", model.MenuTargetTypeEntity).
+		Where("(parent_id = ya_entity.module_id OR parent_id IN (?))", directories).
+		Order("status desc, id asc").Limit(1)
+	return query.Joins("LEFT JOIN LATERAL (?) AS nav ON true", navigation).
+		Joins("LEFT JOIN ya_menu AS nav_directory ON nav_directory.id = nav.parent_id AND nav_directory.parent_id = ya_entity.module_id AND nav_directory.target_type = ?", model.MenuTargetTypeGroup)
 }
 
 func fillEntityUserNames(db *gorm.DB, items []EntityListItem) error {

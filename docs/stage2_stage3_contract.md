@@ -301,7 +301,7 @@ interface MessageDTO {
 | POST | `/entity/:id/import` | multipart `file`（xlsx/csv） | `{total, success, failed: [{row, error}], record_ids: number[]}` |
 | GET | `/admin/entities/import-template` | - | xlsx 实体定义模板文件流 |
 | POST | `/admin/entities/import/preview` | multipart `file`（xls/xlsx/csv） | `{entity_name, entity_api_name, fields: [{row, field, label, type, type_label, required, options, target_api_name, hint}]}` |
-| POST | `/admin/entities/import` | multipart `file`（xls/xlsx/csv），可选 `definition` JSON（预览修改） | `{entity_id, entity_name, entity_api_name, field_count}` |
+| POST | `/admin/entities/import` | multipart `file`（xls/xlsx/csv），可选 `definition` JSON（预览修改）、`module_id`、`directory_id` | `{entity_id, entity_name, entity_api_name, field_count}` |
 
 - 导出列：`标题` + 启用字段按 `sort` 排序（用 `label` 作表头）+ `创建人` + `创建时间` + `更新时间`；导出走字段白名单与 `can_view`。
 - 模板列同导出（不含系统列数据），必填字段在表头后加 `*`。

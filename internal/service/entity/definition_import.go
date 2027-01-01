@@ -12,6 +12,7 @@ import (
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/service/system"
 
 	"github.com/extrame/xls"
 	"github.com/xuri/excelize/v2"
@@ -358,6 +359,19 @@ func addDefinitionTemplateGuide(f *excelize.File) error {
 
 // ImportDefinition 解析实体模板，并在一个事务内创建实体、默认布局、字段与关系。
 func ImportDefinition(db *gorm.DB, uid int64, filename string, r io.Reader, edits *DefinitionImportEdits) (*DefinitionImportResult, error) {
+	return ImportDefinitionInModule(db, uid, filename, r, edits, 0)
+}
+
+// ImportDefinitionInModule 在导入事务中同时设置实体所属模块并建立菜单。
+func ImportDefinitionInModule(db *gorm.DB, uid int64, filename string, r io.Reader, edits *DefinitionImportEdits, moduleID int64) (*DefinitionImportResult, error) {
+	return ImportDefinitionInDirectory(db, uid, filename, r, edits, moduleID, 0)
+}
+
+// ImportDefinitionInDirectory 在导入事务中设置所属模块及目录。
+func ImportDefinitionInDirectory(db *gorm.DB, uid int64, filename string, r io.Reader, edits *DefinitionImportEdits, moduleID, directoryID int64) (*DefinitionImportResult, error) {
+	if moduleID == 0 && directoryID != 0 {
+		return nil, system.ErrEntityMenuModuleRequired
+	}
 	var plan *definitionImportPlan
 	var err error
 	if edits != nil {
@@ -397,6 +411,7 @@ func ImportDefinition(db *gorm.DB, uid int64, filename string, r io.Reader, edit
 		}
 		e := &model.Entity{
 			Name:       plan.EntityName,
+			ModuleID:   moduleID,
 			APIName:    plan.EntityAPIName,
 			TitleField: "title",
 			AclMode:    model.AclModeAll,
@@ -406,6 +421,14 @@ func ImportDefinition(db *gorm.DB, uid int64, filename string, r io.Reader, edit
 		}
 		if err := tx.Create(e).Error; err != nil {
 			return err
+		}
+		if moduleID != 0 {
+			if err := createModuleMenu(tx, uid, e, directoryID, true); err != nil {
+				return err
+			}
+			if err := audit.Record(tx, e.TableName(), e.ID, model.LogEventAdd, "module_id", "", fmt.Sprint(moduleID), uid); err != nil {
+				return err
+			}
 		}
 		result.EntityID = e.ID
 		layouts := []model.EntityLayout{

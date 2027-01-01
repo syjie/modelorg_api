@@ -19,6 +19,7 @@ const (
 // Entity 实体元数据（一实体一物理表 ya_entity_{api_name}）。
 type Entity struct {
 	ID                 int64      `gorm:"primaryKey;autoIncrement" json:"id"`
+	ModuleID           int64      `gorm:"not null;default:0;index" json:"module_id"`
 	Name               string     `gorm:"size:64;not null" json:"name"`
 	APIName            string     `gorm:"size:64;not null;uniqueIndex" json:"api_name"`
 	TitleField         string     `gorm:"size:64;not null;default:title" json:"title_field"`

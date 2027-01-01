@@ -9,7 +9,7 @@
   `middleware.Auth` 每次按数据库当前用户状态覆盖身份与权限，停用用户立即失效。
 - 管理端：`/api/v1/admin/*` 由 `middleware.SuperOnly` 保护，按数据库当前 `is_super`（而非 JWT 声明）判断；
   非超管返回 `code=403`。系统写操作的 Service 层再次执行 `requireSuper`，避免绕过路由校验。
-- 应用端只读：`GET /api/v1/menus` 返回当前用户可见的启用菜单树（目标实体/流程必须已发布或可用；
+- 应用端只读：`GET /api/v1/menus` 返回当前用户可见的启用菜单树（实体/流程目标必须已发布才会显示；
   普通用户按启用角色授权的菜单 + 父级闭包过滤；超管返回全部启用且目标可用的菜单）。
   `GET /api/v1/users`、`GET /api/v1/depts` 当前仅要求登录态，用于人员/部门选择，不按超管或菜单限制。
 - 兼容别名：旧 `/api/v1/users`（写与导入）、`/api/v1/depts`（写）、`/api/v1/roles*`、`/api/v1/menus`（写）、
@@ -104,7 +104,8 @@ interface MenuDTO {
   icon: string
   sort: number
   status: 0 | 1
-  target_type?: 'page' | 'group' | 'entity' | 'flow'
+  target_type?: 'page' | 'group' | 'entity' | 'flow' | 'button'
+  is_entity_group?: boolean
   target_key?: string
   target_id?: number
   children?: MenuDTO[]
@@ -116,10 +117,25 @@ interface MenuDTO {
 | GET | `/admin/system/menus` | - | 完整菜单树（含停用菜单与已下架目标，用于配置与角色授权） |
 | POST | `/admin/system/menus` | `{parent_id?, title, path?, icon?, sort?, status?, target_type?, target_key?, target_id?}` | `MenuDTO` |
 | PUT | `/admin/system/menus/:id` | 同上可选项 | `MenuDTO` |
+| PUT | `/admin/system/menus/sort` | `{parent_id, menu_ids: number[]}`，全部同级菜单 ID 按新顺序排列 | `{parent_id}`（事务保存） |
 | DELETE | `/admin/system/menus/:id` | - | `{id}`（有子菜单时 409） |
 
-应用端 `GET /api/v1/menus` 与上述管理端树不同：只返回启用且目标可用的菜单；普通用户按启用角色授权过滤并补齐父级闭包，
-超管也仅看到启用且目标可用的菜单；侧边栏完全由该接口驱动。
+菜单树采用模块、目录、菜单、按钮四级结构，目录可以省略。
+
+| 层级 | 节点配置 | 允许的下级 |
+| --- | --- | --- |
+| 模块 | `parent_id=0`，业务模块使用 `group`，内置模块使用 `page` | 业务模块与固定流程模块下可配置目录、菜单 |
+| 目录 | 非顶级 `group`，无路由，仅展开或收起 | 菜单 |
+| 菜单 | 非顶级 `page`、`entity`、`flow`，绑定页面或业务目标 | 按钮 |
+| 按钮 | `target_type=button`，`target_key` 为同一菜单下唯一的非空权限标识 | 无 |
+
+按钮节点参与管理端菜单树和角色授权，可独立勾选，`target_id=0`、`path` 为空。当前阶段支持权限配置，实际业务操作仍由现有实体及流程权限控制。
+
+顶级 `group` 通过 `is_entity_group` 区分业务模块与历史系统分组。流程是固定内置模块（`target_type=page`、`target_key=flows`、`path=/app/flows`），可切换显示状态。实体管理负责业务模块、目录和实体导航入口，菜单管理展示树并配置内置导航及流程菜单。实体入口使用实体当前名称展示，不能从菜单管理手工新增、修改归属或删除。实体的 `module_id` 记录其所属业务模块，独立于菜单记录是否显示。创建实体时可传 `module_id`、`directory_id` 和 `menu_visible`，在同一事务内创建实体和对应菜单。草稿及禁用实体的菜单仅在管理端可见。
+
+`GET /admin/entities?module_id=0` 筛选未归属模块的实体，正整数筛选指定模块，省略时查询全部。`directory_id` 正整数筛选指定目录，0 筛选没有目录的实体，省略时包含模块下的所有实体。可选 `entity_id` 筛选单个实体。列表返回 `module_id`、`directory_id`、`menu_id` 与 `menu_visible`，按菜单树顺序分页。`GET /admin/entities/navigation` 返回完整实体目录节点 `[{id, name, module_id, directory_id, menu_id}]`，包含未归属实体及隐藏菜单实体，独立于分页。`PUT /admin/entities/:id/navigation` 接收可选的 `module_id`、`directory_id`（0 直接归属模块）、`menu_visible`。目录必须属于所选模块，实体管理和菜单管理共用此接口切换实体菜单显示，更换模块或目录时保留已有菜单 ID 和角色授权。模块存在所属实体时禁止删除或改作目录。两个管理入口的拖拽排序均使用 `/admin/system/menus/sort`，同级节点共用 `ya_menu.sort`。
+
+应用端 `GET /api/v1/menus` 排除按钮配置节点，只返回自身及其祖先均启用且目标已发布的导航菜单；普通用户按启用角色授权过滤并补齐父级闭包。停用模块隐藏整棵子树，工作台、待办、消息和个人设置等内置模块也使用 `status` 控制导航显示。
 
 ## 审计日志 `/admin/system/logs`（仅超管）
 

@@ -87,11 +87,12 @@ func preparedColumnMatches(actual gorm.ColumnType, requested Column) bool {
 	expected := strings.Fields(definition)[0]
 	kind := strings.SplitN(expected, "(", 2)[0]
 	if strings.HasSuffix(expected, "[]") {
+		actualType := actual.DatabaseTypeName()
 		switch kind {
 		case "varchar":
-			return actual.DatabaseTypeName() == "_varchar"
+			return actualType == "_varchar" || actualType == expected || actualType == strings.Replace(expected, "varchar", "character varying", 1)
 		case "bigint[]":
-			return actual.DatabaseTypeName() == "_int8"
+			return actualType == "_int8" || actualType == expected
 		}
 	}
 	switch kind {
