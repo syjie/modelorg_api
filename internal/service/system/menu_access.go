@@ -50,14 +50,14 @@ func userHasMenuTarget(db *gorm.DB, uid int64, targetType string, targetID int64
 func CheckRuntimeEntityAccess(db *gorm.DB, actor Actor, entityID int64) error {
 	var e model.Entity
 	if err := db.Session(&gorm.Session{NewDB: true}).
-		Select("id", "status").
+		Select("id", "status", "owner_entity_id").
 		First(&e, entityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrRuntimeForbidden
 		}
 		return err
 	}
-	if e.Status != model.EntityStatusPublished {
+	if e.Status != model.EntityStatusPublished || e.OwnerEntityID != nil {
 		return ErrRuntimeForbidden
 	}
 	if actor.IsSuper {

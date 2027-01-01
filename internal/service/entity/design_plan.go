@@ -57,21 +57,29 @@ type DesignConsumer struct {
 	Status  int    `json:"status"`
 }
 
+// OwnedSubtablePlan records the independently verified release of an owned detail.
+type OwnedSubtablePlan struct {
+	EntityID int64       `json:"entity_id"`
+	Name     string      `json:"name"`
+	Plan     *DesignPlan `json:"plan"`
+}
+
 // DesignPlan 将变更与本次检查的版本和依赖绑定。
 type DesignPlan struct {
-	Source        string            `json:"source"`
-	OwnerFlowID   int64             `json:"owner_flow_id"`
-	Running       int64             `json:"running"`
-	Consumers     []DesignConsumer  `json:"consumers"`
-	Revision      int64             `json:"revision"`
-	BaseVersionID int64             `json:"base_version_id"`
-	Fingerprint   string            `json:"fingerprint"`
-	Rows          int64             `json:"rows"`
-	Changes       []DesignChange    `json:"changes"`
-	References    []EntityReference `json:"references"`
-	DDL           []string          `json:"ddl"`
-	Validation    design.Result     `json:"validation"`
-	Allowed       bool              `json:"allowed"`
+	Source         string              `json:"source"`
+	OwnedSubtables []OwnedSubtablePlan `json:"owned_subtables,omitempty"`
+	OwnerFlowID    int64               `json:"owner_flow_id"`
+	Running        int64               `json:"running"`
+	Consumers      []DesignConsumer    `json:"consumers"`
+	Revision       int64               `json:"revision"`
+	BaseVersionID  int64               `json:"base_version_id"`
+	Fingerprint    string              `json:"fingerprint"`
+	Rows           int64               `json:"rows"`
+	Changes        []DesignChange      `json:"changes"`
+	References     []EntityReference   `json:"references"`
+	DDL            []string            `json:"ddl"`
+	Validation     design.Result       `json:"validation"`
+	Allowed        bool                `json:"allowed"`
 }
 
 func decodeDesignSnapshot(metadata model.JSONObject) (*DesignSnapshot, error) {
@@ -116,6 +124,18 @@ func lockDesignDependencies(tx *gorm.DB, id int64) error {
 	for _, r := range next.Relations {
 		if r.TargetEntityID > 0 {
 			ids = append(ids, r.TargetEntityID)
+		}
+	}
+	for _, child := range next.OwnedSubtables {
+		if child.EntityID > 0 {
+			ids = append(ids, child.EntityID)
+		}
+		if child.Design != nil {
+			for _, relation := range child.Design.Relations {
+				if relation.TargetEntityID > 0 {
+					ids = append(ids, relation.TargetEntityID)
+				}
+			}
 		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -173,8 +193,30 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 	if err != nil {
 		return nil, nil, err
 	}
-	if live.Entity.PublishedVersionID == nil || *live.Entity.PublishedVersionID != draft.BaseVersionID || next.Entity.ID != id || live.Entity.APIName != next.Entity.APIName {
+	if !draftMatchesEntity(live.Entity, draft) || next.Entity.ID != id || live.Entity.APIName != next.Entity.APIName {
 		return nil, nil, ErrVersionConflict
+	}
+	if live.Entity.OwnerEntityID != nil && ownerDesignID(tx) != *live.Entity.OwnerEntityID {
+		return nil, nil, ErrNoPermission
+	}
+	if err := checkOwnedSubtableRevisions(tx, next); err != nil {
+		return nil, nil, err
+	}
+	var childPlans []OwnedSubtablePlan
+	for _, child := range next.OwnedSubtables {
+		if !ownedSubtableActive(next, child.EntityID) {
+			continue
+		}
+		childPlan, _, err := prepareDesignPlan(managingOwnedDesign(tx, id), child.EntityID, child.Revision)
+		if err != nil {
+			return nil, nil, err
+		}
+		childPlans = append(childPlans, OwnedSubtablePlan{EntityID: child.EntityID, Name: ownedSubtableName(next, child.EntityID), Plan: childPlan})
+	}
+	// Parent validation must use the pending definitions of owned details. Shared
+	// targets still resolve against their published metadata.
+	if len(next.OwnedSubtables) > 0 {
+		tx = withOwnedDesignOverrides(tx, next.OwnedSubtables)
 	}
 	validation, err := ValidateEntityDesign(tx, id, &EntityDesignCandidate{Entity: next.Entity, Fields: &next.Fields, Relations: &next.Relations, Layouts: &next.Layouts, ACLs: &next.Acls, FieldPermissions: &next.FieldACLs, Rules: &next.Rules})
 	if err != nil {
@@ -186,7 +228,17 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 	}
 	plan := &DesignPlan{Revision: expected, BaseVersionID: draft.BaseVersionID, References: refs.References, Validation: validation, Allowed: validation.Valid, Changes: []DesignChange{}, DDL: []string{}}
 	plan.Source = draft.Source
-	if err := tx.Table(EntityTableName(live.Entity.APIName)).Where("is_deleted = 0").Count(&plan.Rows).Error; err != nil {
+	plan.OwnedSubtables = childPlans
+	for _, child := range childPlans {
+		plan.DDL = append(plan.DDL, child.Plan.DDL...)
+		if len(child.Plan.Changes) > 0 || !child.Plan.Allowed {
+			plan.add("subtable", "", "专属子表 "+child.Name+" 联合发布检查", !child.Plan.Allowed)
+		}
+	}
+	initial := draft.BaseVersionID == 0
+	if initial {
+		plan.add("initial", "", "首次发布实体", false)
+	} else if err := tx.Table(EntityTableName(live.Entity.APIName)).Where("is_deleted = 0").Count(&plan.Rows).Error; err != nil {
 		return nil, nil, err
 	}
 	if live.Entity.Name != next.Entity.Name || live.Entity.TitleField != next.Entity.TitleField || live.Entity.Remark != next.Entity.Remark || !sameJSONValue(live.Entity.LabelsJSON, next.Entity.LabelsJSON) || !sameJSONValue(live.Layouts, next.Layouts) {
@@ -200,9 +252,6 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 	}
 	if !sameJSONValue(live.Relations, next.Relations) {
 		plan.add("relation", "", "关系配置变更", false)
-	}
-	if !sameJSONValue(live.UniqueRules, next.UniqueRules) {
-		plan.add("constraint", "", "唯一约束需单独检查旧数据", true)
 	}
 	byID := map[int64]model.EntityField{}
 	for _, field := range live.Fields {
@@ -224,12 +273,11 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 				plan.add("incompatible", field.Field, err.Error(), true)
 				continue
 			}
-			stmts, err := buildFieldDDL(live.Entity, &field)
+			_, err := ColumnSpecs(&field)
 			if err != nil {
 				plan.add("incompatible", field.Field, err.Error(), true)
 				continue
 			}
-			plan.DDL = append(plan.DDL, stmts...)
 			plan.add("add", field.Field, "新增兼容字段，保留所有旧列", false)
 			if designRequired(field) && plan.Rows > 0 {
 				plan.add("constraint", field.Field, "新增必填约束前须完成旧值回填", true)
@@ -240,9 +288,14 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 			plan.add("incompatible", old.Field, "禁止原地改名、改型或更改列签名，请新增列、映射回填并核对，再切换引用和停用旧列", true)
 			continue
 		}
+		for _, key := range []string{"date_precision", "range_mode", "region_level", "richtext_format"} {
+			if !sameJSONValue(old.PropsJSON[key], field.PropsJSON[key]) {
+				plan.add("incompatible", field.Field, "既有字段的存储语义不能原地切换，请新增字段并迁移", true)
+			}
+		}
 		if old.Status != field.Status {
 			if field.Status == 0 {
-				plan.add("disable", field.Field, "停用字段，保留物理列", refs.Blocking[field.Field] || old.IsSystem)
+				plan.add("disable", field.Field, "停用字段，保留物理列", disableBlockedByReferences(refs.References, field.Field, next) || old.IsSystem)
 			} else {
 				plan.add("enable", field.Field, "重新启用已有字段", false)
 			}
@@ -282,7 +335,7 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 	shared := false
 	for _, flow := range consumers {
 		if flow.FormMode == model.FlowFormModeSelf {
-			if plan.OwnerFlowID != 0 || flow.Status != model.FlowStatusPublished {
+			if plan.OwnerFlowID != 0 || (flow.Status != model.FlowStatusPublished && !(initial && flow.Status == model.FlowStatusDraft)) {
 				plan.add("incompatible", "", "私有实体需要唯一且在线的所属流程联合发布", true)
 			}
 			plan.OwnerFlowID = flow.ID
@@ -291,7 +344,7 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 		}
 		plan.Consumers = append(plan.Consumers, DesignConsumer{ID: flow.ID, Name: flow.Name, Version: flow.Version, Status: flow.Status})
 	}
-	if shared || plan.Running > 0 || plan.OwnerFlowID != 0 {
+	if shared || plan.Running > 0 || plan.OwnerFlowID != 0 && !initial {
 		for index := range plan.Changes {
 			change := &plan.Changes[index]
 			if change.Kind == "rules" && ruleBehaviorChanged(live.Rules, next.Rules) {
@@ -310,7 +363,7 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 			if field.Status == 0 {
 				continue
 			}
-			if (!exists && designRequired(field)) || (exists && (!sameJSONValue(old.ValidateJSON, field.ValidateJSON) || !sameJSONValue(old.OptionsJSON, field.OptionsJSON))) {
+			if (!exists && designRequired(field)) || (exists && (!sameJSONValue(old.ValidateJSON, field.ValidateJSON) || optionSelectionChanged(old, field))) {
 				plan.add("constraint", field.Field, "已发布流程或在途实例依赖原约束，请保留兼容列并先升级引用", true)
 			}
 		}
@@ -325,6 +378,12 @@ func prepareDesignPlan(tx *gorm.DB, id, expected int64) (*DesignPlan, *DesignSna
 			return nil, nil, err
 		}
 		targets[r.TargetEntityID] = target
+	}
+	if err := checkPreparedDesignStructure(tx, next, plan, initial); err != nil {
+		return nil, nil, err
+	}
+	if err := prepareDesignUniqueRules(tx, live, next, plan, initial); err != nil {
+		return nil, nil, err
 	}
 	properties := compareDesignSnapshots(live, next)
 	for index := range plan.Changes {
@@ -382,4 +441,36 @@ func (change DesignChange) includes(property DesignCompareItem) bool {
 
 func valueForDesignOrder(ref EntityReference) string {
 	return fmt.Sprintf("%s/%d/%s/%s", ref.Source, ref.SourceID, ref.Field, ref.Path)
+}
+
+func disableBlockedByReferences(refs []EntityReference, field string, next *DesignSnapshot) bool {
+	for _, ref := range refs {
+		if !ref.Blocking || ref.Field != field {
+			continue
+		}
+		switch ref.Source {
+		case ReferenceSourceTitle:
+			if next.Entity.TitleField != field {
+				continue
+			}
+		case ReferenceSourceLayout:
+			stillBound := false
+			for _, layout := range next.Layouts {
+				for _, binding := range scanMetadataFieldRefs(layout.SchemaJSON, "schema_json") {
+					if binding.field == field {
+						stillBound = true
+					}
+				}
+			}
+			if !stillBound {
+				continue
+			}
+		case ReferenceSourceRelation:
+			if ref.Path == "field_id" {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }

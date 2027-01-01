@@ -23,15 +23,16 @@ type DraftReleaseInput struct {
 // DraftReleasePlan 描述发布影响，不执行设计写入或结构变更。
 type DraftReleasePlan struct {
 	DraftRevision
-	Fingerprint          string           `json:"fingerprint"`
-	Validation           design.Result    `json:"validation"`
-	Changes              []FlowDesignDiff `json:"changes"`
-	Additions            []string         `json:"additions"`
-	Retained             []string         `json:"retained"`
-	Blockers             []string         `json:"blockers"`
-	Consumers            []string         `json:"consumers"`
-	PermissionExpansions []string         `json:"permission_expansions"`
-	Running              int64            `json:"running"`
+	Fingerprint          string             `json:"fingerprint"`
+	Validation           design.Result      `json:"validation"`
+	Changes              []FlowDesignDiff   `json:"changes"`
+	Additions            []string           `json:"additions"`
+	Retained             []string           `json:"retained"`
+	Blockers             []string           `json:"blockers"`
+	Consumers            []string           `json:"consumers"`
+	PermissionExpansions []string           `json:"permission_expansions"`
+	EntityPlan           *entity.DesignPlan `json:"entity_plan,omitempty"`
+	Running              int64              `json:"running"`
 	newFields            []entity.FieldSyncSpec
 }
 
@@ -95,13 +96,40 @@ func draftPlanTx(tx *gorm.DB, actor Actor, def *model.FlowDefinition, draft *mod
 	}
 	plan.PermissionExpansions = permissionExpansions(previous.FlowJSON, input.FlowJSON, specs)
 	var existing []entity.FieldSyncSpec
+	entityDraft, err := entity.GetDesignDraft(tx, def.EntityID)
+	if err != nil {
+		return nil, err
+	}
+	managedPrivate := def.FormMode == model.FlowFormModeSelf && entityDraft != nil && entityDraft.Source == entity.FlowPrivateDraftSource
+	if managedPrivate {
+		plan.EntityPlan, err = entity.PreviewDesignDraft(tx, def.EntityID, entityDraft.Revision)
+		if err != nil {
+			return nil, err
+		}
+		for _, change := range plan.EntityPlan.Changes {
+			if change.Blocked {
+				plan.Blockers = append(plan.Blockers, change.Message)
+			}
+		}
+		if !plan.EntityPlan.Validation.Valid {
+			for _, issue := range plan.EntityPlan.Validation.Issues {
+				if issue.Severity == design.SeverityError {
+					plan.Blockers = append(plan.Blockers, issue.Message)
+				}
+			}
+		}
+	}
 	for _, spec := range entitySyncSpecs(specs) {
 		bound[spec.Field] = true
 		if _, found := fields[spec.Field]; found {
 			existing = append(existing, spec)
 			continue
 		}
-		if def.FormMode != model.FlowFormModeSelf || detail.Entity.PublishedVersionID != nil {
+		if managedPrivate {
+			plan.Additions = append(plan.Additions, spec.Field)
+			continue
+		}
+		if def.FormMode != model.FlowFormModeSelf || detail.Entity.PublishedVersionID != nil || spec.Type == "signature" {
 			plan.Blockers = append(plan.Blockers, spec.Field+" 请先在实体设计草稿中发布兼容列")
 			continue
 		}
@@ -224,11 +252,20 @@ func PublishFlowDraft(db *gorm.DB, actor Actor, id int64, input DraftReleaseInpu
 		if err != nil {
 			return err
 		}
-		if _, err := saveDefinitionDesign(tx, actor, id, payload, draftReleaseSource, 0); err != nil {
+		var published *PublishResult
+		publish := func(inner *gorm.DB) error {
+			if _, err := saveDefinitionDesign(inner, actor, id, payload, draftReleaseSource, 0); err != nil {
+				return err
+			}
+			var err error
+			published, err = publishDefinition(inner, actor, id, true)
 			return err
 		}
-		published, err := publishDefinition(tx, actor, id, true)
-		if err != nil {
+		if plan.EntityPlan != nil {
+			if _, err := entity.PublishWithOwner(tx, def.EntityID, actor.UID, plan.EntityPlan.Revision, plan.EntityPlan.Fingerprint, def.ID, publish); err != nil {
+				return err
+			}
+		} else if err := publish(tx); err != nil {
 			return err
 		}
 		current, err := loadDefinitionByID(tx, id)

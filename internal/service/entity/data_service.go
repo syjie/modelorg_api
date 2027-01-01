@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -98,6 +99,9 @@ func UserRoleIDs(db *gorm.DB, uid int64) ([]int64, error) {
 
 // CreateRecord 新建实体记录（字段白名单 + 校验 + 默认值 + 流水号）。
 func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, data map[string]any) (int64, error) {
+	if !allowOwnedRecordCreate(db, e) {
+		return 0, ErrMasterDetailOwnership
+	}
 	db = apptime.WithDB(db, apptime.FromDB(db))
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_create"); err != nil {
 		return 0, err
@@ -122,6 +126,10 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		detail := &EntityDetail{Entity: e, Fields: fields}
 		prepared := prepareCreateValues(fields, data, uid, deptID, apptime.FromDB(tx))
+		signatures, err := prepareSignatureInputs(tx, fields, prepared, nil, uid)
+		if err != nil {
+			return err
+		}
 		values, err := EvaluateEntityValues(
 			tx, detail, policy, prepared, uid, deptID, isSuper, nil,
 		)
@@ -131,9 +139,15 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 		if err := validateLookupReferences(tx, e, fields, uid, deptID, isSuper, values); err != nil {
 			return err
 		}
+		if err := validateOrganizationValues(tx, fields, values, nil, deptID); err != nil {
+			return err
+		}
 		insert := make(map[string]any, len(fields)+6)
 		for _, f := range fields {
 			if f.Status != model.FieldStatusEnabled {
+				continue
+			}
+			if f.Type == "signature" && deferSerials(tx) {
 				continue
 			}
 			if f.Type == "masterDetail" {
@@ -141,16 +155,22 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 			}
 			v := values[f.Field]
 			if f.Type == "serial" {
+				if deferSerials(tx) {
+					continue
+				}
 				seq, err := NextSerial(tx, e.ID, f.Field, f.PropsJSON)
 				if err != nil {
 					return err
 				}
 				v = seq
 			}
+			if err := validateNewChoices(&f, v, nil); err != nil {
+				return err
+			}
 			if err := validateFieldValue(&f, v); err != nil {
 				return err
 			}
-			if isEmpty(v) {
+			if isEmpty(v) || f.Type == "signature" {
 				continue
 			}
 			cols, cErr := convertForInsert(&f, v)
@@ -161,7 +181,11 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				insert[k] = vv
 			}
 		}
-		insert["title"] = titleOf(values, fields, insert, e)
+		title := titleOf(values, fields, insert, e)
+		if len([]rune(title)) > 255 {
+			return ErrTitleTooLong
+		}
+		insert["title"] = title
 		insert["owner"] = uid
 		insert["owner_dept"] = deptID
 		insert["create_uid"] = uid
@@ -174,6 +198,21 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 		}); err != nil {
 			return mapUniqueRuleViolation(tx, e, err)
 		}
+		if err := bindDesignerAttachments(tx, e, fields, recordID, uid, values, nil); err != nil {
+			return err
+		}
+		if err := resolveSignatureWrites(tx, e, recordID, uid, values, signatures); err != nil {
+			return err
+		}
+		for _, signature := range signatures {
+			code := signature.field.Field
+			if err := tx.Table(EntityTableName(e.APIName)).Where("id = ?", recordID).UpdateColumn(code, values[code]).Error; err != nil {
+				return err
+			}
+			if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventUpdate, code, "", fmt.Sprint(values[code]), uid); err != nil {
+				return err
+			}
+		}
 		for _, field := range fields {
 			if field.Type == "masterDetail" && field.Status == model.FieldStatusEnabled {
 				if err := validateMasterDetailRowCounts(tx, e.ID, recordID); err != nil {
@@ -182,7 +221,7 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				break
 			}
 		}
-		if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", titleOf(values, fields, insert, e), uid); err != nil {
+		if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", title, uid); err != nil {
 			return err
 		}
 		changeKey := fmt.Sprintf("create-%d", recordID)
@@ -207,7 +246,7 @@ func prepareCreateValues(
 	prepared := cloneMap(data)
 	for index := range fields {
 		field := &fields[index]
-		if field.Status != model.FieldStatusEnabled || field.Type == "masterDetail" {
+		if field.Status != model.FieldStatusEnabled || field.Type == "masterDetail" || field.Type == "signature" {
 			continue
 		}
 		if value, exists := prepared[field.Field]; exists && !isEmpty(value) {
@@ -231,6 +270,11 @@ func UpdateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 // UpdateRecordByAutomation 供自动化执行器写入经授权的目标记录。
 // 仍执行实体与字段权限、规则和唯一约束校验；事务内先锁定目标行，保证并发动作顺序执行。
 func UpdateRecordByAutomation(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid, deptID int64, isSuper bool, recordID int64, patch map[string]any) error {
+	for _, field := range fields {
+		if _, exists := patch[field.Field]; exists && field.Type == "signature" {
+			return fieldValidationError(field.Label, "自动化不能代替本人签署")
+		}
+	}
 	table := EntityTableName(e.APIName)
 	return db.Transaction(func(tx *gorm.DB) error {
 		var lockedID int64
@@ -384,6 +428,14 @@ func updateRecord(
 		}
 
 		previousValues := recordRuleValues(fields, old)
+		patch = cloneMap(patch)
+		signatures, err := prepareSignatureInputs(tx, fields, patch, previousValues, uid)
+		if err != nil {
+			return err
+		}
+		if err := resolveSignatureWrites(tx, e, recordID, uid, patch, signatures); err != nil {
+			return err
+		}
 		merged := cloneMap(previousValues)
 		merged["id"] = recordID
 		changedFields := make(map[string]bool, len(patch))
@@ -419,9 +471,32 @@ func updateRecord(
 		if err := validateLookupReferences(tx, e, fields, uid, deptID, isSuper, effectivePatch); err != nil {
 			return err
 		}
+		for _, field := range fields {
+			if value, changed := effectivePatch[field.Field]; changed {
+				if err := validateNewChoices(&field, value, previousValues[field.Field]); err != nil {
+					return err
+				}
+			}
+		}
+		if err := validateOrganizationValues(tx, fields, effectivePatch, previousValues, deptID); err != nil {
+			return err
+		}
+		if err := bindDesignerAttachments(tx, e, fields, recordID, uid, effectivePatch, previousValues); err != nil {
+			return err
+		}
 		updates, err := buildRecordUpdates(fields, effectivePatch)
 		if err != nil {
 			return err
+		}
+		if title, sync := updatedRecordTitle(e, fields, ruleValues, effectivePatch); sync {
+			if len([]rune(title)) > 255 {
+				return ErrTitleTooLong
+			}
+			if title != toStr(old["title"]) {
+				updates["title"] = title
+			} else {
+				delete(updates, "title")
+			}
 		}
 		dbUpdates := make(map[string]any, len(updates)+2)
 		for k, v := range updates {
@@ -600,9 +675,6 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 	if err := validateQueryFieldAccess(policy, fields, filters, sort, e); err != nil {
 		return RecordPage{}, err
 	}
-	if keyword != "" && !EntityTitleReadable(policy, e, fields) {
-		return RecordPage{}, ErrNoPermission
-	}
 	readableFields := NewFieldVisibility(policy, fields).ReadableFields(fields)
 	if page < 1 {
 		page = 1
@@ -612,8 +684,9 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 	}
 	table := EntityTableName(e.APIName)
 	q := recordScope(db, e, uid, deptID, isSuper).Table(table).Where("is_deleted = 0")
-	if keyword != "" {
-		q = q.Where("title ILIKE ?", "%"+keyword+"%")
+	q, err = applyEntityKeyword(db, q, e, fields, policy, keyword)
+	if err != nil {
+		return RecordPage{}, err
 	}
 	if err := applyFilters(q, fields, filters); err != nil {
 		return RecordPage{}, err
@@ -765,13 +838,19 @@ func applyLookupWriteback(
 	if err := db.Where("entity_id = ? AND type = ?", e.ID, "lookup").Find(&relations).Error; err != nil {
 		return err
 	}
+	return applyLookupWritebackForRelations(db, relations, fields, policy, values, changedLookups, uid, deptID, isSuper, guard)
+}
+
+func applyLookupWritebackForRelations(db *gorm.DB, relations []model.EntityRelation, fields []model.EntityField,
+	policy RuntimeFieldPolicy, values map[string]any, changedLookups map[string]bool, uid, deptID int64,
+	isSuper bool, guard LookupReadGuard) error {
 	fieldByID := make(map[int64]model.EntityField, len(fields))
 	fieldByCode := fieldIndex(fields)
 	for _, field := range fields {
 		fieldByID[field.ID] = field
 	}
 	for _, relation := range relations {
-		if len(relation.WritebackJSON) == 0 {
+		if relation.Type != "lookup" || len(relation.WritebackJSON) == 0 {
 			continue
 		}
 		lookupField, exists := fieldByID[relation.FieldID]
@@ -1084,11 +1163,33 @@ func rejectDraftData(e *model.Entity) error {
 	return nil
 }
 
+// updatedRecordTitle 返回自定义标题应同步的新值。配置字段非空时优先；清空时使用本次显式标题或空值。
+func updatedRecordTitle(e *model.Entity, fields []model.EntityField, values, patch map[string]any) (string, bool) {
+	if e.TitleField == "" || e.TitleField == "title" {
+		return "", false
+	}
+	_, fieldUpdated := patch[e.TitleField]
+	_, titleUpdated := patch["title"]
+	if isEmpty(values[e.TitleField]) && !fieldUpdated && !titleUpdated {
+		return "", false
+	}
+	titleValues := cloneMap(values)
+	titleValues["title"] = patch["title"]
+	return titleOf(titleValues, fields, nil, e), true
+}
+
 func titleOf(data map[string]any, fields []model.EntityField, insert map[string]any, e *model.Entity) string {
 	if e.TitleField != "" && e.TitleField != "title" {
 		if v, ok := data[e.TitleField]; ok && !isEmpty(v) {
 			return toStr(v)
 		}
+		if v, ok := insert[e.TitleField]; ok && !isEmpty(v) {
+			return toStr(v)
+		}
+		if v := data["title"]; !isEmpty(v) {
+			return toStr(v)
+		}
+		return ""
 	}
 	if v, ok := data["title"]; ok && !isEmpty(v) {
 		return toStr(v)
@@ -1241,16 +1342,23 @@ func isSafeColumn(col string) bool {
 }
 
 func buildOrder(sort string, fields []model.EntityField) string {
-	if strings.HasPrefix(sort, "-") {
-		name := strings.TrimPrefix(sort, "-")
-		if column := safeOrderColumn(name, fields); column != "" {
-			return column + " desc"
+	parts := make([]string, 0)
+	for _, raw := range strings.Split(sort, ",") {
+		name := strings.TrimPrefix(raw, "-")
+		column := safeOrderColumn(name, fields)
+		if column == "" {
+			continue
 		}
+		direction := " asc"
+		if strings.HasPrefix(raw, "-") {
+			direction = " desc"
+		}
+		parts = append(parts, column+direction)
 	}
-	if column := safeOrderColumn(sort, fields); column != "" {
-		return column
+	if len(parts) == 0 {
+		return "update_time desc"
 	}
-	return "update_time desc"
+	return strings.Join(parts, ", ") + ", id asc"
 }
 
 func safeOrderColumn(name string, fields []model.EntityField) string {
@@ -1294,10 +1402,37 @@ func normalizeRowForFields(row map[string]any, fields []model.EntityField) {
 		raw := row[f.Field]
 		multi := propsBool(f.PropsJSON, "multiple")
 		switch f.Type {
+		case "date":
+			if managedTemporal(f) {
+				if parsed, ok := parseManagedDate(raw); ok {
+					row[f.Field] = temporalDateAnchor(f, parsed)
+				}
+			}
+		case "datetime":
+			if managedTemporal(f) {
+				if parsed, ok := parseManagedTime(raw, "datetime"); ok {
+					row[f.Field] = parsed.Format(time.RFC3339)
+				}
+			}
 		case "checkbox", "cascader", "attachment":
 			row[f.Field] = ParsePgArray(raw)
 		case "datetimerange":
 			row[f.Field] = []any{row[f.Field+"_start"], row[f.Field+"_end"]}
+			if managedTemporal(f) {
+				kind := "datetime"
+				if f.PropsJSON["range_mode"] == "date" {
+					kind = "date"
+				}
+				if start, ok := parseManagedTime(row[f.Field+"_start"], kind); ok {
+					if end, ok := parseManagedTime(row[f.Field+"_end"], kind); ok {
+						if kind == "date" {
+							row[f.Field] = []any{start.Format("2006-01-02"), end.Format("2006-01-02")}
+						} else {
+							row[f.Field] = []any{start.Format(time.RFC3339), end.Format(time.RFC3339)}
+						}
+					}
+				}
+			}
 			delete(row, f.Field+"_start")
 			delete(row, f.Field+"_end")
 		case "member", "department":
@@ -1360,10 +1495,14 @@ func resolveLookupTitlesForPrincipals(
 	if len(rows) == 0 {
 		return nil
 	}
+	if err := resolveOrganizationLabels(db, fields, rows); err != nil {
+		return err
+	}
 	type targetInfo struct {
 		table      string
 		titleField string
 		display    []string
+		references []string
 		filters    map[string]any
 		fields     map[string]model.EntityField
 		readable   bool
@@ -1402,6 +1541,7 @@ func resolveLookupTitlesForPrincipals(
 		}
 		readable := available
 		var display []string
+		var references []string
 		var byCode map[string]model.EntityField
 		if readable {
 			var targetFields []model.EntityField
@@ -1428,6 +1568,16 @@ func resolveLookupTitlesForPrincipals(
 					readable = false
 				}
 			}
+			for _, lookup := range fields {
+				if lookup.ID != rel.FieldID {
+					continue
+				}
+				for _, code := range lookupReferenceCodes(lookup) {
+					if targetField, exists := byCode[code]; exists && lookupColumn(targetField) && visibility.CanRead(code) {
+						references = append(references, code)
+					}
+				}
+			}
 			for _, code := range rel.DisplayFieldsJSON {
 				field, exists := byCode[code]
 				if !exists || code == tf || !visibility.CanRead(code) || !lookupColumn(field) {
@@ -1440,6 +1590,7 @@ func resolveLookupTitlesForPrincipals(
 			table:      EntityTableName(t.APIName),
 			titleField: tf,
 			display:    display,
+			references: references,
 			filters:    rel.FieldFiltersJSON,
 			fields:     byCode,
 			readable:   readable,
@@ -1477,7 +1628,7 @@ func resolveLookupTitlesForPrincipals(
 		}
 		var found []map[string]any
 		query := recordScopeForPrincipals(db, &info.entity, principals).Table(info.table).
-			Select(append([]string{"id", info.titleField}, info.display...)).
+			Select(append(append([]string{"id", info.titleField}, info.display...), info.references...)).
 			Where("id IN ? AND is_deleted = 0 AND status = 1", ids)
 		for code, filter := range info.filters {
 			query = applySimpleFilter(query, info.fields[code], filter)
@@ -1486,6 +1637,7 @@ func resolveLookupTitlesForPrincipals(
 			return fmt.Errorf("解析关联字段 %s 标题：%w", f.Field, err)
 		}
 		titleMap := make(map[int64]string, len(found))
+		referenceMap := make(map[int64]map[string]any, len(found))
 		for _, m := range found {
 			id, _ := toInt64Safe(m["id"])
 			parts := []string{toStr(m[info.titleField])}
@@ -1495,11 +1647,25 @@ func resolveLookupTitlesForPrincipals(
 				}
 			}
 			titleMap[id] = strings.Join(parts, " · ")
+			if len(info.references) > 0 {
+				referenceMap[id] = make(map[string]any, len(info.references))
+				for _, code := range info.references {
+					referenceMap[id][code] = toStr(m[code])
+				}
+			}
 		}
 		for _, row := range rows {
 			id, _ := toInt64Safe(row[f.Field])
 			if title, ok := titleMap[id]; ok {
 				row[f.Field+"_title"] = title
+				if reference := referenceMap[id]; len(reference) > 0 {
+					group, _ := row["__lookup_references"].(map[string]any)
+					if group == nil {
+						group = map[string]any{}
+						row["__lookup_references"] = group
+					}
+					group[f.Field] = reference
+				}
 			} else if id > 0 {
 				row[f.Field+"_title"] = "[受限记录]"
 			}
@@ -1561,6 +1727,11 @@ func isEmpty(v any) bool {
 
 // validateFieldValue 基础校验（必填 / 类型 / 长度 / 数值范围 / 格式），提示文案与参考项目保持一致。
 func validateFieldValue(f *model.EntityField, v any) error {
+	normalized, err := normalizeManagedTemporal(*f, v)
+	if err != nil {
+		return err
+	}
+	v = normalized
 	vr := f.ValidateJSON
 	label := strings.TrimSpace(f.Label)
 	if label == "" {
@@ -1575,7 +1746,16 @@ func validateFieldValue(f *model.EntityField, v any) error {
 
 	switch f.Type {
 	case "input", "textarea", "richtext":
-		text := toStr(v)
+		if isManagedRichText(*f) {
+			_, content, err := inspectRichText(toStr(v))
+			if err != nil {
+				return fieldValidationError(label, err.Error())
+			}
+			if !content && (ruleBool(vr, "required") || ruleBool(vr, "require")) {
+				return fieldValidationError(label, "必填！")
+			}
+		}
+		text := normalizeComponentText(f, toStr(v))
 		if minLen, ok := ruleInt(vr, "min_length", "min"); ok && len([]rune(text)) < minLen {
 			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("至少填写%d个字符", minLen))
 		}
@@ -1612,6 +1792,20 @@ func validateFieldValue(f *model.EntityField, v any) error {
 		if !isValidTimeVariant(v) {
 			return fieldValidationErrorWithRules(vr, label, "时间格式不正确")
 		}
+	case "region":
+		if f.PropsJSON["designer_component"] == "region" {
+			level, ok := ruleInt(f.PropsJSON, "region_level")
+			if !ok {
+				level = 3
+			}
+			if !validRegionCode(toStr(v), level) {
+				return fieldValidationError(label, "行政区划代码无效或与选择精度不符")
+			}
+		}
+	case "signature":
+		if id, err := toInt64Safe(v); err != nil || id <= 0 {
+			return fieldValidationError(label, "签署内容无效")
+		}
 	case "cascader":
 		values, err := toStrSlice(v)
 		if err != nil || len(values) != 2 || strings.TrimSpace(values[0]) == "" || strings.TrimSpace(values[1]) == "" {
@@ -1625,6 +1819,12 @@ func validateFieldValue(f *model.EntityField, v any) error {
 		values, err := toStrSlice(v)
 		if err != nil {
 			return fieldValidationErrorWithRules(vr, label, "选项格式不正确")
+		}
+		if min, ok := ruleInt(vr, "min_items"); ok && len(values) < min {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("至少选择 %d 项", min))
+		}
+		if max, ok := ruleInt(vr, "max_items"); ok && max > 0 && len(values) > max {
+			return fieldValidationErrorWithRules(vr, label, fmt.Sprintf("最多选择 %d 项", max))
 		}
 		for _, value := range values {
 			if !fieldOptionAllowed(f, value) {
@@ -1746,6 +1946,17 @@ func ruleDecimal(rules map[string]any, keys ...string) (*big.Rat, string, bool) 
 	return nil, "", false
 }
 
+func normalizeComponentText(field *model.EntityField, text string) string {
+	if field.Type != "input" || field.PropsJSON["designer_component"] == nil {
+		return text
+	}
+	text = strings.TrimSpace(text)
+	if field.PropsJSON["designer_component"] == "url" && text != "" && !strings.Contains(text, "://") && !strings.Contains(text, ":") {
+		text = "https://" + text
+	}
+	return text
+}
+
 func invalidTextFormatMessage(rules map[string]any, text string) string {
 	format, _ := ruleString(rules, "format", "type")
 	if format == "" && ruleBool(rules, "mobile_format") {
@@ -1755,6 +1966,15 @@ func invalidTextFormatMessage(rules map[string]any, text string) string {
 	case "email":
 		if !isValidEmailAddress(text) {
 			return "邮箱格式不正确"
+		}
+	case "landline":
+		if !regexp.MustCompile(`^[0-9+\-() ]{6,20}$`).MatchString(text) || len(regexp.MustCompile(`[0-9]`).FindAllString(text, -1)) < 6 {
+			return "联系电话格式不正确"
+		}
+	case "url":
+		parsed, err := url.Parse(text)
+		if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.User != nil || strings.ContainsAny(text, " \t\r\n") {
+			return "网址必须是有效的 HTTP 或 HTTPS 地址"
 		}
 	case "mobile", "phone", "telephone":
 		if !regexp.MustCompile(`^1[3-9]\d{9}$`).MatchString(text) {
@@ -2034,6 +2254,11 @@ func isValidTimeValue(raw string) bool {
 
 // convertForInsert 按字段类型把入参转为物理列值（location/lookup 多列）。
 func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
+	normalized, err := normalizeManagedTemporal(*f, v)
+	if err != nil {
+		return nil, err
+	}
+	v = normalized
 	out := make(map[string]any, 2)
 	multi := propsBool(f.PropsJSON, "multiple")
 	switch f.Type {
@@ -2147,8 +2372,16 @@ func convertForInsert(f *model.EntityField, v any) (map[string]any, error) {
 			return nil, fmt.Errorf("%s：关联值必须是目标记录 ID", f.Label)
 		}
 		out[f.Field+"_id"] = id
+	case "signature":
+		id, err := toInt64Safe(v)
+		if err != nil || id <= 0 {
+			return nil, fieldValidationError(f.Label, "签署内容无效")
+		}
+		out[f.Field] = id
 	case "masterDetail":
 		return nil, ErrMasterDetailChild
+	case "input":
+		out[f.Field] = normalizeComponentText(f, toStr(v))
 	case "select", "radio":
 		out[f.Field] = toStr(v)
 	case "serial":
@@ -2163,7 +2396,7 @@ func emptyColumnValues(f *model.EntityField) (map[string]any, error) {
 	out := make(map[string]any, 2)
 	multi := propsBool(f.PropsJSON, "multiple")
 	switch f.Type {
-	case "number", "date", "datetime", "time":
+	case "number", "date", "datetime", "time", "signature":
 		out[f.Field] = nil
 	case "datetimerange":
 		out[f.Field+"_start"] = nil

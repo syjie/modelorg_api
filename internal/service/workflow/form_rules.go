@@ -810,11 +810,11 @@ func formBaseStates(
 		} else if nodeAllowed != nil {
 			editable = false
 		}
-		if !entity.IsRuleWritableField(field) {
+		if field.Type != "signature" && !entity.IsRuleWritableField(field) {
 			editable = false
 		}
 		spec, bound := specByField[field.Field]
-		if bound && !formRuleFieldWritable(spec) || !bound && len(specByField) > 0 && !field.IsSystem {
+		if bound && !formRuleFieldWritable(spec) && !(field.Type == "signature" && spec.EntityType == "signature") || !bound && len(specByField) > 0 && !field.IsSystem {
 			editable = false
 		}
 		base[field.Field] = rules.State{
@@ -1188,13 +1188,16 @@ func applyFormRulesDetailedWithLookupGuard(
 			)
 		}
 		if changed && !entity.IsComputedField(field) &&
-			(!baseState.Visible || baseState.Readonly) {
+			(field.Type == "signature" || !baseState.Visible || baseState.Readonly) {
 			return nil, fmt.Errorf("%w：联动规则尝试写入只读字段 %s", entity.ErrNoPermission, code)
 		}
 		if !state.Visible {
 			continue
 		}
 		value := current[code]
+		if field.Type == "signature" && entity.IsProvisionalWorkflowRecord(tx) {
+			continue
+		}
 		if state.Required && isEmptyPreviewValue(value) {
 			return nil, fmt.Errorf("%w：%s 为联动必填字段", entity.ErrValidateFailed, field.Label)
 		}
@@ -1206,6 +1209,12 @@ func applyFormRulesDetailedWithLookupGuard(
 		fieldCopy.ValidateJSON = cloneFormMap(field.ValidateJSON)
 		if state.Required {
 			fieldCopy.ValidateJSON["required"] = true
+		}
+		if field.Type == "signature" && !isEmptyPreviewValue(value) {
+			if err := entity.ValidateSignatureCandidate(value); err != nil {
+				return nil, fmt.Errorf("%w：%s %v", entity.ErrValidateFailed, field.Label, err)
+			}
+			continue
 		}
 		if err := entity.ValidateFieldValue(&fieldCopy, value); err != nil {
 			return nil, err

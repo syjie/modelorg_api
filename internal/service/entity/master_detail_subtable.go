@@ -176,6 +176,9 @@ func validateMasterDetailSubtableConfigForTarget(
 	config MasterDetailSubtableConfig,
 	targetEntityID int64,
 ) error {
+	if candidate := designOverride(db, targetEntityID); candidate != nil {
+		return validateMasterDetailSubtableFields(config, candidate.Fields)
+	}
 	var fields []model.EntityField
 	if err := db.Where(
 		"entity_id = ? AND status = ?",
@@ -383,5 +386,11 @@ func removeMasterDetailHiddenFields(
 		delete(row, field.Field)
 		delete(row, field.Field+"_id")
 		delete(row, field.Field+"_title")
+		if labels, ok := row["__organization_labels"].(map[string]any); ok {
+			delete(labels, field.Field)
+		}
+		if refs, ok := row["__lookup_references"].(map[string]any); ok {
+			delete(refs, field.Field)
+		}
 	}
 }

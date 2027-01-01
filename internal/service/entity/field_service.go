@@ -120,6 +120,9 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 			return ErrFieldCountExceeded
 		}
 		if in.Type == "lookup" || in.Type == "masterDetail" {
+			if err := validateOwnedTarget(tx, entityID, in.Relation.TargetEntityID, in.Type); err != nil {
+				return err
+			}
 			if err := tx.Model(&model.Entity{}).
 				Where("id = ?", in.Relation.TargetEntityID).
 				Count(&count).Error; err != nil {
@@ -165,10 +168,10 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 				return fmt.Errorf("%w：%s", ErrValidateFailed, issue.Message)
 			}
 		}
-		if err := validateFieldAggregateCandidate(
-			tx, detail, *f,
-		); err != nil {
-			return err
+		if !applyingCompleteDesign(tx, entityID) {
+			if err := validateFieldAggregateCandidate(tx, detail, *f); err != nil {
+				return err
+			}
 		}
 		if err := ensureAggregateSourceCompatible(tx, f); err != nil {
 			return err
@@ -185,7 +188,8 @@ func AddField(db, ddlDB *gorm.DB, uid, entityID int64, in FieldInput) (*model.En
 				return err
 			}
 		}
-		if e.Status == model.EntityStatusPublished {
+		publishing, _ := tx.Statement.Context.Value(publishDesignKey{}).(int64)
+		if e.Status == model.EntityStatusPublished && publishing != entityID {
 			stmts, err := buildFieldDDL(&e, f)
 			if err != nil {
 				return err
@@ -272,6 +276,9 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 			if err := validateRelationRequired(f.Type, in.Relation); err != nil {
 				return err
 			}
+			if err := validateOwnedTarget(tx, f.EntityID, in.Relation.TargetEntityID, f.Type); err != nil {
+				return err
+			}
 		}
 		var existingRelation model.EntityRelation
 		existingRelationFound := false
@@ -338,10 +345,10 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 		detail = entityDetailWithFieldCandidate(
 			detail, f, candidateRelation,
 		)
-		if err := validateFieldAggregateCandidate(
-			tx, detail, f,
-		); err != nil {
-			return err
+		if !applyingCompleteDesign(tx, f.EntityID) {
+			if err := validateFieldAggregateCandidate(tx, detail, f); err != nil {
+				return err
+			}
 		}
 		if err := ensureAggregateSourceCompatible(tx, &f); err != nil {
 			return err
@@ -449,6 +456,11 @@ func UpdateField(db, ddlDB *gorm.DB, uid, fieldID int64, in FieldUpdateInput) er
 }
 
 func validateEntityDesignWrite(tx *gorm.DB, entityID int64) error {
+	// Managed publication validates the complete candidate before applying any
+	// metadata and revalidates it after every field, relation and layout is saved.
+	if applyingCompleteDesign(tx, entityID) {
+		return nil
+	}
 	result, err := ValidateEntityDesign(tx, entityID, nil)
 	if err != nil {
 		return err

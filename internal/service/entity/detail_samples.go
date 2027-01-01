@@ -81,10 +81,20 @@ func WithDetailSamples(db *gorm.DB, parent *EntityDetail, policy RuntimeFieldPol
 				continue
 			}
 			for _, op := range []string{"can_create", "can_view"} {
-				if err := CanAccessEntity(db, child.Entity, person.id, false, op); err != nil {
-					return nil, err
+				var p RuntimeFieldPolicy
+				var err error
+				if override := designOverride(db, child.Entity.ID); override != nil {
+					var allowed bool
+					p, allowed, err = draftSnapshotPolicy(db, override, RelationPreviewPrincipal{UID: person.id}, op)
+					if err == nil && !allowed {
+						return nil, ErrNoPermission
+					}
+				} else {
+					if err := CanAccessEntity(db, child.Entity, person.id, false, op); err != nil {
+						return nil, err
+					}
+					p, err = LoadRuntimeFieldPolicyForOperation(db, child.Entity, child.Fields, person.id, false, op)
 				}
-				p, err := LoadRuntimeFieldPolicyForOperation(db, child.Entity, child.Fields, person.id, false, op)
 				if err != nil {
 					return nil, err
 				}
@@ -101,9 +111,12 @@ func WithDetailSamples(db *gorm.DB, parent *EntityDetail, policy RuntimeFieldPol
 		if err != nil {
 			return nil, err
 		}
-		ruleList, err := loadEntityRules(db, child.Entity.ID)
-		if err != nil {
-			return nil, err
+		ruleList := child.Rules
+		if designOverride(db, child.Entity.ID) == nil {
+			ruleList, err = loadEntityRules(db, child.Entity.ID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		child.sampleContext = &detailSampleContext{now: now, variables: variables, rules: ruleList}
 		for _, relation := range child.Relations {
@@ -146,13 +159,19 @@ func WithDetailSamples(db *gorm.DB, parent *EntityDetail, policy RuntimeFieldPol
 				return nil, fmt.Errorf("%s 第 %d 行：%w", field.Label, index+1, err)
 			}
 			if child.sampleContext.hasLookup {
-				if err := validateLookupReferences(db, child.Entity, child.Fields, uid, deptID, super, data); err != nil {
+				if err := validateLookupReferencesForRelations(db, child.Relations, child.Fields, uid, deptID, super, data); err != nil {
 					return nil, err
 				}
+			}
+			if err := validateOrganizationValues(db, child.Fields, data, nil, deptID); err != nil {
+				return nil, err
 			}
 			for _, f := range child.Fields {
 				if f.Status != model.FieldStatusEnabled || f.Type == "serial" || f.Type == "masterDetail" {
 					continue
+				}
+				if err := validateNewChoices(&f, data[f.Field], nil); err != nil {
+					return nil, fmt.Errorf("%s 第 %d 行：%w", field.Label, index+1, err)
 				}
 				if err := validateFieldValue(&f, data[f.Field]); err != nil {
 					return nil, fmt.Errorf("%s 第 %d 行：%w", field.Label, index+1, err)

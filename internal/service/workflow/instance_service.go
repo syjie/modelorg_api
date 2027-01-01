@@ -136,6 +136,9 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 		if err != nil {
 			return err
 		}
+		if in.Draft && ed.Entity.PublishedVersionID != nil {
+			tx = entity.WithDeferredSerials(tx)
+		}
 		if err := enforceFillCreatePolicy(def, actor, in.Draft); err != nil {
 			return err
 		}
@@ -244,6 +247,10 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 			if title == "" {
 				title = strings.TrimSpace(toStrValue(row["title"]))
 			}
+		}
+		// 自定义主字段是流程申请名称的来源，系统标题模式保留独立标题。
+		if ed.Entity.TitleField != "" && ed.Entity.TitleField != "title" {
+			title = strings.TrimSpace(toStrValue(record["title"]))
 		}
 		if title == "" {
 			title = def.Name
@@ -579,14 +586,27 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 	if err != nil {
 		return nil, err
 	}
+	formSnapshot, fillSnapshot, flowSnapshot, runtimeNodes := instanceDesignForDetail(inst, flow, ed, nodes)
+	policy = instanceParticipantFieldPolicy(policy, ed.Fields, inst, tasks, runtimeNodes, actor)
 	visibility := entity.NewFieldVisibility(policy, ed.Fields)
+	runtimeEntity.Fields = visibility.ReadableFields(runtimeEntity.Fields)
+	visibleIDs := map[int64]bool{}
+	for _, field := range runtimeEntity.Fields {
+		visibleIDs[field.ID] = true
+	}
+	visibleRelations := runtimeEntity.Relations[:0]
+	for _, relation := range runtimeEntity.Relations {
+		if visibleIDs[relation.FieldID] {
+			visibleRelations = append(visibleRelations, relation)
+		}
+	}
+	runtimeEntity.Relations = visibleRelations
 	lookupPolicies, err := runtimeLookupFieldPolicies(
 		db, ed, actor.UID, actor.IsSuper,
 	)
 	if err != nil {
 		return nil, err
 	}
-	formSnapshot, fillSnapshot, flowSnapshot, runtimeNodes := instanceDesignForDetail(inst, flow, ed, nodes)
 	formSnapshot = asMapOrEmpty(runtimeFilteredValueWithVisibility(
 		formSnapshot, visibility, lookupPolicies,
 	))
@@ -606,6 +626,28 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 			}
 		} else {
 			record = row
+			for _, field := range ed.Fields {
+				if visibility.CanRead(field.Field) {
+					continue
+				}
+				delete(record, field.Field)
+				delete(record, field.Field+"_id")
+				delete(record, field.Field+"_title")
+				if columns, err := entity.ColumnSpecs(&field); err == nil {
+					for _, column := range columns {
+						delete(record, column.Name)
+					}
+				}
+				if labels, ok := record["__organization_labels"].(map[string]any); ok {
+					delete(labels, field.Field)
+				}
+				if refs, ok := record["__lookup_references"].(map[string]any); ok {
+					delete(refs, field.Field)
+				}
+			}
+			if !entity.EntityTitleReadable(policy, ed.Entity, ed.Fields) {
+				delete(record, "title")
+			}
 		}
 	}
 
@@ -657,6 +699,7 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 			DueTime:      t.DueTime,
 			UrgedCount:   t.UrgedCount,
 			IsCurrent:    t.IsCurrent,
+			Round:        t.Version,
 			BranchID:     t.BranchID,
 			HandleTime:   t.HandleTime,
 			CreateTime:   t.CreateTime,
@@ -1189,4 +1232,132 @@ func advanceAfterApprovalTx(
 	updates := map[string]any{"current_node_key": inst.CurrentNodeKey}
 	changes := []fieldChange{fieldChangeOf("current_node_key", oldNode, inst.CurrentNodeKey)}
 	return updateInstanceTx(tx, inst, actor, updates, changes)
+}
+
+// ReadInstanceSignature checks the instance participant and current node field
+// policy using the same redacted record returned by instance detail.
+func ReadInstanceSignature(db *gorm.DB, actor Actor, instanceID, signatureID int64) (*model.RecordSignature, error) {
+	detail, err := GetInstanceDetail(db, actor, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, field := range detail.Fields {
+		if field.Type != "signature" {
+			continue
+		}
+		if fmt.Sprint(detail.Record[field.Field]) == fmt.Sprint(signatureID) {
+			return entity.ReadSignatureSnapshotForAuthorizedRecord(db, signatureID, detail.Entity.ID, detail.Instance.RecordID, field.ID)
+		}
+	}
+	return nil, entity.ErrNoPermission
+}
+
+func instanceParticipantFieldPolicy(base entity.RuntimeFieldPolicy, fields []model.EntityField, instance *model.FlowInstance, tasks []model.FlowTask, nodes []FlowNodeDTO, actor Actor) entity.RuntimeFieldPolicy {
+	if actor.IsSuper {
+		return base
+	}
+	keys, historical := map[string]bool{}, map[string]bool{}
+	for _, task := range tasks {
+		if task.AssigneeUID != actor.UID {
+			continue
+		}
+		historical[task.NodeKey] = true
+		if task.IsCurrent && task.Status == model.FlowTaskStatusPending {
+			keys[task.NodeKey] = true
+		}
+	}
+	if len(keys) == 0 && actor.UID == instance.ApplicantUID {
+		if start, err := FindStartNode(nodes); err == nil {
+			keys[start.NodeKey] = true
+		}
+	}
+	if len(keys) == 0 {
+		keys = historical
+	}
+	if len(keys) == 0 {
+		return base
+	}
+	permissionMaps := []map[string]string{}
+	for _, node := range nodes {
+		if !keys[node.NodeKey] {
+			continue
+		}
+		permissions := nodeFieldPermissionMap(node)
+		if len(permissions) == 0 {
+			return base
+		}
+		permissionMaps = append(permissionMaps, permissions)
+	}
+	if len(permissionMaps) == 0 {
+		return base
+	}
+	policy := entity.RuntimeFieldPolicy{Restricts: true, Access: map[string]string{}}
+	for _, field := range fields {
+		access := entity.FieldAccessHidden
+		if base.CanRead(field.Field) {
+			for _, permissions := range permissionMaps {
+				if permissions[field.Field] == "H" {
+					continue
+				}
+				access = entity.FieldAccessRead
+				if permissions[field.Field] == "E" && base.CanWrite(field.Field) {
+					access = entity.FieldAccessEdit
+					break
+				}
+			}
+		}
+		policy.Access[field.Field] = access
+	}
+	return policy
+}
+
+// CheckInstanceAttachmentAccess permits only files referenced by a visible
+// field of the instance's authorized record.
+func CheckInstanceAttachmentAccess(db *gorm.DB, actor Actor, instanceID, entityID, recordID, attachmentID int64) error {
+	detail, err := GetInstanceDetail(db, actor, instanceID)
+	if err != nil {
+		return err
+	}
+	if detail.Entity.ID == entityID && detail.Instance.RecordID == recordID {
+		if entity.RecordReferencesAttachment(detail.Fields, detail.Record, attachmentID) {
+			return nil
+		}
+		return entity.ErrNoPermission
+	}
+	for _, relation := range detail.Relations {
+		if !entity.IsMasterDetailRelationType(relation.Type) || relation.TargetEntityID != entityID {
+			continue
+		}
+		child, err := entity.GetEntity(db, entityID)
+		if err != nil {
+			return err
+		}
+		row, err := entity.GetRecord(db, child.Entity, child.Fields, child.Relations, recordID, actor.UID, actor.DeptID, actor.IsSuper)
+		if err != nil {
+			return err
+		}
+		if fmt.Sprint(row["master_id"]) != fmt.Sprint(detail.Instance.RecordID) {
+			return entity.ErrNoPermission
+		}
+		config, err := entity.MasterDetailSubtableConfigOf(relation)
+		if err != nil {
+			return err
+		}
+		visible := []model.EntityField{}
+		for _, field := range child.Fields {
+			allowed := len(config.Columns) == 0 && !config.ColumnsRestricted
+			for _, column := range config.Columns {
+				if column.Field == field.Field && column.Permission != entity.MasterDetailColumnHidden {
+					allowed = true
+				}
+			}
+			if allowed {
+				visible = append(visible, field)
+			}
+		}
+		if entity.RecordReferencesAttachment(visible, row, attachmentID) {
+			return nil
+		}
+	}
+	return entity.ErrNoPermission
 }

@@ -725,6 +725,16 @@ func collectRelationReferences(
 	}
 	for _, relation := range incoming {
 		candidates := incomingRelationReferenceCandidates(relation)
+		var lookup model.EntityField
+		if err := db.Select("id", "status", "props_json").First(&lookup, relation.FieldID).Error; err == nil {
+			if lookup.Status == model.FieldStatusEnabled {
+				for _, code := range lookupReferenceCodes(lookup) {
+					candidates = append(candidates, relationReferenceCandidate{field: code, path: "props_json.reference_fields", reason: "实时引用节点依赖该来源字段"})
+				}
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 		for _, candidate := range candidates {
 			if candidate.field == "" || !matches(candidate.field) {
 				continue
@@ -1145,7 +1155,7 @@ func (scan *metadataScanner) walk(value any, path string) {
 					scan.refs = append(scan.refs, metadataFieldRef{field: field, path: childPath})
 				}
 			}
-			if _, isFieldKey := metadataFieldKeys[key]; isFieldKey {
+			if _, isFieldKey := metadataFieldKeys[key]; isFieldKey && !(key == "source_field" && strings.HasSuffix(path, ".reference")) {
 				for _, field := range stringValues(child) {
 					scan.refs = append(scan.refs, metadataFieldRef{field: field, path: childPath})
 				}

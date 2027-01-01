@@ -9,23 +9,27 @@ import (
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/service/entity"
 
 	"gorm.io/gorm"
 )
 
 // MessageDTO 站内消息对外数据结构。
 type MessageDTO struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	Content     string     `json:"content"`
-	Type        string     `json:"type"`
-	SenderUID   int64      `json:"sender_uid"`
-	ReceiverUID int64      `json:"receiver_uid"`
-	BizType     string     `json:"biz_type"`
-	BizID       int64      `json:"biz_id"`
-	IsRead      bool       `json:"is_read"`
-	ReadTime    *time.Time `json:"read_time"`
-	CreateTime  time.Time  `json:"create_time"`
+	ID                 int64      `json:"id"`
+	Title              string     `json:"title"`
+	Content            string     `json:"content"`
+	Type               string     `json:"type"`
+	SenderUID          int64      `json:"sender_uid"`
+	SenderName         string     `json:"sender_name"`
+	InstanceTitle      string     `json:"instance_title,omitempty"`
+	InstanceAccessible bool       `json:"instance_accessible,omitempty"`
+	ReceiverUID        int64      `json:"receiver_uid"`
+	BizType            string     `json:"biz_type"`
+	BizID              int64      `json:"biz_id"`
+	IsRead             bool       `json:"is_read"`
+	ReadTime           *time.Time `json:"read_time"`
+	CreateTime         time.Time  `json:"create_time"`
 }
 
 // MessagePage 站内消息分页结果。
@@ -155,8 +159,78 @@ func ListMessages(db *gorm.DB, uid int64, page, limit int, unreadOnly bool) (*Me
 		return nil, err
 	}
 	list := make([]MessageDTO, 0, len(rows))
+	senderIDs := make([]int64, 0, len(rows))
+	instanceIDs := make([]int64, 0, len(rows))
 	for i := range rows {
-		list = append(list, toMessageDTO(&rows[i]))
+		senderIDs = append(senderIDs, rows[i].SenderUID)
+		if rows[i].BizType == "flow_instance" && rows[i].BizID > 0 {
+			instanceIDs = append(instanceIDs, rows[i].BizID)
+		}
+	}
+	senderNames := make(map[int64]string)
+	if ids := uniquePositiveIDs(senderIDs); len(ids) > 0 {
+		var senders []model.User
+		if err := db.Select("id", "nickname", "username").Where("id IN ?", ids).Find(&senders).Error; err != nil {
+			return nil, err
+		}
+		for _, sender := range senders {
+			name := strings.TrimSpace(sender.Nickname)
+			if name == "" {
+				name = sender.Username
+			}
+			senderNames[sender.ID] = name
+		}
+	}
+	instanceTitles := make(map[int64]string)
+	accessible := make(map[int64]bool)
+	if ids := uniquePositiveIDs(instanceIDs); len(ids) > 0 {
+		var receiver model.User
+		if err := db.Select("id", "is_super").First(&receiver, uid).Error; err != nil {
+			return nil, err
+		}
+		var instances []model.FlowInstance
+		if err := db.Select("id", "entity_id", "applicant_uid", "title").Where("id IN ?", ids).Find(&instances).Error; err != nil {
+			return nil, err
+		}
+		var assignedIDs, ccIDs []int64
+		if err := db.Model(&model.FlowTask{}).Where("instance_id IN ? AND assignee_uid = ?", ids, uid).Pluck("instance_id", &assignedIDs).Error; err != nil {
+			return nil, err
+		}
+		if err := db.Model(&model.FlowCc{}).Where("instance_id IN ? AND uid = ?", ids, uid).Pluck("instance_id", &ccIDs).Error; err != nil {
+			return nil, err
+		}
+		participants := make(map[int64]bool)
+		for _, id := range append(assignedIDs, ccIDs...) {
+			participants[id] = true
+		}
+		titleAccess := make(map[int64]bool)
+		for _, inst := range instances {
+			if !receiver.IsSuper && inst.ApplicantUID != uid && !participants[inst.ID] {
+				continue
+			}
+			accessible[inst.ID] = true
+			readable, checked := titleAccess[inst.EntityID]
+			if !checked {
+				var err error
+				readable, err = entity.CanViewEntityTitle(db, inst.EntityID, uid, receiver.IsSuper)
+				if err != nil {
+					return nil, err
+				}
+				titleAccess[inst.EntityID] = readable
+			}
+			if readable {
+				instanceTitles[inst.ID] = inst.Title
+			}
+		}
+	}
+	for i := range rows {
+		dto := toMessageDTO(&rows[i])
+		dto.SenderName = senderNames[dto.SenderUID]
+		if dto.BizType == "flow_instance" {
+			dto.InstanceTitle = instanceTitles[dto.BizID]
+			dto.InstanceAccessible = accessible[dto.BizID]
+		}
+		list = append(list, dto)
 	}
 	return &MessagePage{Total: total, UnreadCount: unreadCount, List: list}, nil
 }

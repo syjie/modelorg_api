@@ -218,8 +218,24 @@ func normalizeLayoutSchema(schema map[string]any, allowed map[string]struct{}) (
 	for key, value := range schema {
 		result[key] = value
 	}
+	if raw, exists := result["search_fields"]; exists {
+		codes, err := toStrSlice(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w：搜索字段配置无效", ErrLayoutFieldInvalid)
+		}
+		seen := map[string]bool{}
+		for _, code := range codes {
+			if _, ok := allowed[code]; !ok || seen[code] {
+				return nil, fmt.Errorf("%w：搜索字段 %s 不存在或重复", ErrLayoutFieldInvalid, code)
+			}
+			seen[code] = true
+		}
+	}
 	rawFields, exists := result["fields"]
 	if !exists || rawFields == nil {
+		if result["form_layout"] != nil {
+			return nil, fmt.Errorf("%w：画布缺少字段布局", ErrLayoutFieldInvalid)
+		}
 		return result, nil
 	}
 
@@ -267,7 +283,7 @@ func normalizeLayoutSchema(schema map[string]any, allowed map[string]struct{}) (
 				width = "full"
 			}
 		}
-		if width != "full" && width != "half" && width != "third" {
+		if width != "full" && width != "half" && width != "third" && width != "quarter" && width != "twoThirds" && width != "threeQuarters" {
 			return nil, fmt.Errorf("%w：字段 %s 的宽度不合法", ErrLayoutFieldInvalid, field)
 		}
 
@@ -281,6 +297,11 @@ func normalizeLayoutSchema(schema map[string]any, allowed map[string]struct{}) (
 		normalized = append(normalized, next)
 	}
 	result["fields"] = normalized
+	if tree, ok := result["form_layout"]; ok {
+		if err := validateEntityFormTree(tree, normalized); err != nil {
+			return nil, err
+		}
+	}
 	return result, nil
 }
 

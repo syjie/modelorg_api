@@ -6,6 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm/clause"
+	"modelorg-api/internal/model"
+	"modelorg-api/internal/pkg/apptime"
+
 	"gorm.io/gorm"
 )
 
@@ -19,7 +23,7 @@ func NextSerial(db *gorm.DB, entityID int64, field string, props map[string]any)
 	template := propsString(props, "template", "")
 	digits, autoFill := serialNumberSettings(props)
 
-	now := time.Now()
+	now := apptime.FromDB(db)
 	year, month, day := now.Year(), int(now.Month()), now.Day()
 	layout := ""
 	switch dateFormat {
@@ -27,23 +31,43 @@ func NextSerial(db *gorm.DB, entityID int64, field string, props map[string]any)
 		layout = "20060102"
 	case "Ym":
 		layout = "200601"
+		day = 0
 	case "Y":
 		layout = "2006"
-	case "":
-		// 无日期段：计数器周期为全年（year 保留，month/day 归零避免混淆）
 		month, day = 0, 0
+	case "":
+		// 无日期段：跨年连续编号。
+		year, month, day = 0, 0, 0
 	default:
 		return "", fmt.Errorf("流水号 date_format 不支持：%s", dateFormat)
 	}
 
 	var seq int64
 	err := db.Transaction(func(tx *gorm.DB) error {
-		return tx.Raw(`
-			INSERT INTO ya_entity_serial (entity_id, field, year, month, day, seq)
-			VALUES (?, ?, ?, ?, ?, 1)
-			ON CONFLICT (entity_id, field, year, month, day)
-			DO UPDATE SET seq = ya_entity_serial.seq + 1
-			RETURNING seq`, entityID, field, year, month, day).Scan(&seq).Error
+		// 旧版本按更细的日期周期计数，首次切换时从该周期已有最大值继续。
+		query := tx.Model(&model.EntitySerial{}).Where("entity_id = ? AND field = ?", entityID, field)
+		if year != 0 {
+			query = query.Where("year = ?", year)
+		}
+		if month != 0 {
+			query = query.Where("month = ?", month)
+		}
+		if day != 0 {
+			query = query.Where("day = ?", day)
+		}
+		var previous int64
+		if err := query.Select("COALESCE(MAX(seq), 0)").Scan(&previous).Error; err != nil {
+			return err
+		}
+		counter := model.EntitySerial{EntityID: entityID, Field: field, Year: year, Month: month, Day: day, Seq: previous + 1}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "entity_id"}, {Name: "field"}, {Name: "year"}, {Name: "month"}, {Name: "day"}},
+			DoUpdates: clause.Assignments(map[string]any{"seq": gorm.Expr("ya_entity_serial.seq + 1")}),
+		}, clause.Returning{Columns: []clause.Column{{Name: "seq"}}}).Create(&counter).Error; err != nil {
+			return err
+		}
+		seq = counter.Seq
+		return nil
 	})
 	if err != nil {
 		return "", err
@@ -51,6 +75,17 @@ func NextSerial(db *gorm.DB, entityID int64, field string, props map[string]any)
 
 	if template != "" {
 		return renderSerialTemplate(template, now, seq, digits, autoFill), nil
+	}
+	if props["designer_component"] == "serial" {
+		var parts []string
+		if prefix != "" {
+			parts = append(parts, prefix)
+		}
+		if layout != "" {
+			parts = append(parts, now.Format(layout))
+		}
+		parts = append(parts, formatSerialSeq(seq, digits, autoFill))
+		return strings.Join(parts, propsString(props, "separator", "")), nil
 	}
 	b := strings.Builder{}
 	b.WriteString(prefix)

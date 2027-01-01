@@ -506,7 +506,14 @@ func FlowInstanceSubmit(db *gorm.DB) gin.HandlerFunc {
 			response.Error(c, 400, err.Error())
 			return
 		}
-		result, err := workflow.SubmitInstance(db, flowActor(c), id)
+		var input struct {
+			Signatures map[string]any `json:"signatures"`
+		}
+		if err := bindOptionalFlowJSON(c, &input); err != nil {
+			response.Error(c, 400, "签名提交参数错误")
+			return
+		}
+		result, err := workflow.SubmitInstance(db, flowActor(c), id, input.Signatures)
 		if err != nil {
 			flowErr(c, err)
 			return

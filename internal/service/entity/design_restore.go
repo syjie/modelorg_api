@@ -38,31 +38,14 @@ func RestoreDesignVersion(db *gorm.DB, id, versionID, uid, revision int64) (*Des
 		if err != nil {
 			return err
 		}
-		live.Entity.Name = old.Entity.Name
-		live.Entity.TitleField = old.Entity.TitleField
-		live.Entity.Remark = old.Entity.Remark
-		live.Entity.LabelsJSON = old.Entity.LabelsJSON
-		previous := fieldIndex(old.Fields)
-		for i, current := range live.Fields {
-			if f, ok := previous[current.Field]; ok && current.ID == f.ID && !current.IsSystem {
-				live.Fields[i] = f
-			}
-		}
-		for i, current := range live.Relations {
-			if r := relationOf(old.Relations, current.FieldID); r != nil && r.ID == current.ID {
-				live.Relations[i] = *r
-			}
-		}
-		for i, current := range live.Layouts {
-			for _, layout := range old.Layouts {
-				if current.ID == layout.ID {
-					live.Layouts[i].Name = layout.Name
-					live.Layouts[i].SchemaJSON = layout.SchemaJSON
-					live.Layouts[i].IsDefault = layout.IsDefault
+		restoreDesignMetadata(live, old)
+		for i := range live.OwnedSubtables {
+			for _, historical := range old.OwnedSubtables {
+				if live.OwnedSubtables[i].EntityID == historical.EntityID && historical.Design != nil {
+					restoreDesignMetadata(live.OwnedSubtables[i].Design, historical.Design)
 				}
 			}
 		}
-		live.Rules = old.Rules
 		saved, err = saveDesignDraft(tx, id, uid, revision, *live, fmt.Sprintf("restore:%d", version.VersionNo))
 		if err != nil {
 			return err
@@ -77,4 +60,32 @@ func RestoreDesignVersion(db *gorm.DB, id, versionID, uid, revision int64) (*Des
 		return nil, err
 	}
 	return &DesignRestore{EntityDesignDraft: saved, Review: review}, nil
+}
+
+func restoreDesignMetadata(live, old *DesignSnapshot) {
+	live.Entity.Name = old.Entity.Name
+	live.Entity.TitleField = old.Entity.TitleField
+	live.Entity.Remark = old.Entity.Remark
+	live.Entity.LabelsJSON = old.Entity.LabelsJSON
+	previous := fieldIndex(old.Fields)
+	for i, current := range live.Fields {
+		if f, ok := previous[current.Field]; ok && current.ID == f.ID && !current.IsSystem {
+			live.Fields[i] = f
+		}
+	}
+	for i, current := range live.Relations {
+		if r := relationOf(old.Relations, current.FieldID); r != nil && r.ID == current.ID {
+			live.Relations[i] = *r
+		}
+	}
+	for i, current := range live.Layouts {
+		for _, layout := range old.Layouts {
+			if current.ID == layout.ID {
+				live.Layouts[i].Name = layout.Name
+				live.Layouts[i].SchemaJSON = layout.SchemaJSON
+				live.Layouts[i].IsDefault = layout.IsDefault
+			}
+		}
+	}
+	live.Rules = old.Rules
 }

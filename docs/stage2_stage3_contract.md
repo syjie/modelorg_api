@@ -653,3 +653,37 @@ interface MasterDetailSubtableConfig {
 - `044_flow_design_draft.sql`：共享草稿、线上历史引用、草稿发布幂等记录，仅回填设计内容相符的发布快照。
 - 流程模块归属：`internal/model/flow.go`、`internal/service/workflow/`、`internal/handler/flow.go`。
 - 支撑模块归属：`internal/model/support.go`、`internal/service/support/`、`internal/handler/support.go`、`internal/config/config.go`。
+
+## 所见即所得实体设计器
+
+### 设计草稿与发布
+
+实体创建仍使用 `POST /api/v1/admin/entities`。新建实体的 `status=0`，首次打开草稿时 `base_version_id=0`（数据库为 NULL）。实体列表仅查询独立实体。专属明细实体通过 `owner_entity_id` 和 `owner_field_code` 维护归属，不允许独立发布或直接新增明细记录。
+
+| 方法 | 路径（`/api/v1` 下） | 契约 |
+|---|---|---|
+| POST | `/admin/entities/:id/draft` | 打开首版或线上版本修订，返回 `revision`、`base_version_id`、`source`、`design_json` |
+| PUT | `/admin/entities/:id/draft` | `expected_revision` 与完整设计快照，事务处理主表及 `owned_subtables`，冲突响应 code 409 并带当前草稿 |
+| POST | `/admin/entities/:id/draft/simulate` | `expected_revision`、`sample`、`details`、可选 `identity_uid`、`fixed_time`、`permissions_only`。返回可读值、验证、固定时钟、字段和明细授权 |
+| GET | `/admin/entities/:id/draft/relations/:relationId/candidates` | `expected_revision`、`keyword`、`page`、`limit`、可选 `identity_uid`、`owned_child_id`，按交集权限返回候选 |
+| GET | `/admin/entities/:id/draft/fields/:fieldId/organization-options` | `expected_revision`、可选 `identity_uid`、`child_id`，按草稿及身份返回组织树候选 |
+| POST | `/admin/entities/:id/publish` | `dry_run=true` 预演返回 `allowed`、`changes`、`ddl`、`fingerprint`、`owned_subtables`。正式发布必须携带相同修订和最新可发布指纹 |
+| POST | `/admin/entities/:id/versions/:versionID/restore` | 将历史版本恢复为新的可编辑草稿；归属明细按历史联合快照恢复 |
+| POST | `/admin/entities/:id/draft/discard` | `expected_revision`，放弃已发布实体的设计修订 |
+| POST | `/admin/entities/:id/draft/copy` | `name`、`api_name`，复制最后保存的设计并生成独立首版草稿，重新分配专属子表身份、清理版本和授权 |
+| DELETE | `/admin/entities/:id/draft` | `expected_revision`，仅删除符合依赖和结构检查的未发布首版草稿 |
+
+新建及详情布局保存 `schema_json.form_layout`，同时保留平铺投影与旧版移动布局。树中实时引用节点 `reference` 使用 `lookup_field`、`source_field`，记录读取通过 `__lookup_references` 返回获授权的实时值。`writeback_json` 中复制映射支持 `protect_manual`，正式保存保留提交的手工值。列表布局 `search_fields` 为可搜索字段名数组，查询按字段可读权限取交集；`sort` 支持逗号分隔的正序字段及 `-字段` 倒序。
+
+### 组件数据约定
+
+- `props_json.designer_component` 标识新组件的语义。旧版字段继续按原元数据解析。百分比用比例存储，显示精度与存储精度分设。币种仅用于显示和同币种计算。下拉选项的 `value` 是稳定标识，`disabled` 表示不可新选；历史保留值允许继续存在。
+- 日期范围使用 `_start` 和 `_end` 真实列，纯日期返回 `YYYY-MM-DD`，时分秒和日期时间以北京时间为准。公式支持 `RANGE_START(range)`、`RANGE_END(range)`、`RANGE_DURATION(range, 'day'|'hour'|'minute')`；`day` 首尾均计，`hour`、`minute` 计算经过时长。计算结果可通过现有字段参与审批条件。
+- `/entity/:id/fields/:fieldId/organization-options` 返回当前有效候选、完整部门路径及稳定 ID。正式记录中 `__organization_labels` 为可读组织字段的显示标签，包括历史已停用人员或部门；字段或审批节点隐藏时同步去除该元数据。实体字段依然保存 ID。
+- `GET /regions` 返回行政区划字典。省市区字段存稳定代码。附件和图片存附件 ID 数组，正式绑定在业务事务内校验上传者、归属、文件数、实际大小和内容 MIME。富文本 `html_v1` 使用受限安全标签和受保护附件图片；历史富文本按原纯文本展示。试填文件仅保存在浏览器内存，不请求正式附件上传。
+- `GET /auth/signature`、`PUT /auth/signature`、`DELETE /auth/signature?expected_revision=…` 操作会话本人签名存档，使用草稿修订号保护更新。手写或明确选用本人存档后正式提交生成不变的记录级签名快照，`GET /signatures/:id` 支持 `instance_id` 以流程权限校验读取。签名字段存快照 ID，业务流程草稿中的签署和编号延迟到首次正式提交。
+- 专属和共享明细均通过既有主从请求 `request_id`、`details`、`client_row_id` 与 `update_time` 保存显式变化。分页读取保留所有已加载编辑，汇总由服务器按完整授权范围计算；行版本冲突保留输入，未出现在请求的记录不会被删除。
+
+### 迁移与发布顺序
+
+045 首版可空基线、046 专属明细归属、047 个人签名、048 记录签名按现有迁移器执行。业务设计预演返回的 `ddl` 是生成数据库迁移的依据。按一个变更一个迁移文件加入 `internal/database/migrations`，在隔离或开发库执行并核验列、真实类型、索引后，重新预演并发布。正式设计发布事务不执行动态 DDL。已发布历史业务列不通过设计恢复删除。旧设计入口仍可通过 `/admin/entities/:id?legacy=1` 进入。

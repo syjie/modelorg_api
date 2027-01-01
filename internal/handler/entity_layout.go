@@ -3,7 +3,6 @@ package handler
 import (
 	"modelorg-api/internal/pkg/response"
 	"modelorg-api/internal/service/entity"
-	"modelorg-api/internal/service/system"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -25,7 +24,7 @@ func EntityLayoutGet(db *gorm.DB) gin.HandlerFunc {
 func EntityRuntimeLayoutGet(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		entityID := pathID(c)
-		if err := system.CheckRuntimeEntitySchemaAccess(db, systemActor(c), entityID); err != nil {
+		if err := entity.CheckRuntimeSchemaAccess(db, systemActor(c), entityID); err != nil {
 			entityErr(c, err)
 			return
 		}

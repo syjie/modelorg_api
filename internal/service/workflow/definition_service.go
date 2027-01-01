@@ -128,7 +128,7 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 			if err != nil {
 				return err
 			}
-			if ed.Entity.Status != model.EntityStatusPublished {
+			if ed.Entity.Status != model.EntityStatusPublished || ed.Entity.OwnerEntityID != nil {
 				return fmt.Errorf("%w：%s", entity.ErrEntityNotPublished, ed.Entity.Name)
 			}
 			detail = ed
@@ -147,7 +147,7 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 				fieldTypes = formFieldTypesFromEntity(detail.Fields)
 			}
 		case model.FlowFormModeSelf:
-			ed, specs, err := createPrivateEntityTx(tx, actor, name, hasFormJSON, formJSON, in.Fields)
+			ed, specs, err := createPrivateEntityTx(tx, actor, name, hasFormJSON, formJSON, in.Fields, in.ManagedDesign)
 			if err != nil {
 				return err
 			}
@@ -200,6 +200,11 @@ func CreateDefinition(db *gorm.DB, actor Actor, in CreateDefinitionInput) (*Defi
 		}
 		if err := tx.Create(&def).Error; err != nil {
 			return err
+		}
+		if def.FormMode == model.FlowFormModeSelf && in.ManagedDesign {
+			if _, err := entity.OpenManagedDesignDraft(tx, def.EntityID, actor.UID, actor.IsSuper); err != nil {
+				return err
+			}
 		}
 		if hasFormJSON {
 			if err := validateFlowDesignDependencyCandidate(
@@ -325,6 +330,7 @@ func createPrivateEntityTx(
 	hasFormJSON bool,
 	formJSON map[string]any,
 	fields []entity.FieldInput,
+	managedDesign bool,
 ) (*entity.EntityDetail, []FormFieldSpec, error) {
 	var e *model.Entity
 	var err error
@@ -372,8 +378,10 @@ func createPrivateEntityTx(
 			}
 		}
 	}
-	if _, err := entity.PublishEntity(tx, nil, actor.UID, e.ID, false); err != nil {
-		return nil, nil, err
+	if !managedDesign {
+		if _, err := entity.PublishEntity(tx, nil, actor.UID, e.ID, false); err != nil {
+			return nil, nil, err
+		}
 	}
 	detail, err := entity.GetEntity(tx, e.ID)
 	if err != nil {
@@ -908,6 +916,10 @@ func saveDefinitionDesign(
 				if err := entity.SyncReferenceFields(tx, actor.UID, def.EntityID, syncSpecs); err != nil {
 					return err
 				}
+			} else if ed.Entity.Status == model.EntityStatusDraft {
+				if err := entity.SyncInitialFlowFields(tx, actor.UID, def.EntityID, syncSpecs); err != nil {
+					return err
+				}
 			} else {
 				if err := entity.SyncFields(tx, actor.UID, def.EntityID, syncSpecs); err != nil {
 					return err
@@ -1149,15 +1161,18 @@ func PublishEntityWithOwner(db *gorm.DB, actor Actor, id, revision int64, finger
 			if err := requireDefinitionManage(def, actor); err != nil {
 				return entity.ErrNoPermission
 			}
-			if def.Status != model.FlowStatusPublished {
+			if def.Status != model.FlowStatusPublished && def.Status != model.FlowStatusDraft {
 				return ErrDefinitionStatusConflict
 			}
 			owner = *def
 		}
 		var err error
 		draft, err = entity.PublishWithOwner(tx, id, actor.UID, revision, fingerprint, owner.ID, func(inner *gorm.DB) error {
-			if _, err := publishDefinition(inner, actor, owner.ID, true); err != nil {
+			if _, err := publishDefinition(inner, actor, owner.ID, owner.Status == model.FlowStatusPublished); err != nil {
 				return err
+			}
+			if owner.Status == model.FlowStatusDraft {
+				return nil
 			}
 			return rebaseOwnerDraftTx(inner, actor, &owner)
 		})

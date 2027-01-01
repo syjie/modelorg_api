@@ -16,10 +16,10 @@ type EntityDesignVersion struct {
 // TableName 返回实体设计版本表名。
 func (EntityDesignVersion) TableName() string { return "ya_entity_design_version" }
 
-// EntityDesignDraft 是基于已发布版本的共享编辑草稿。
+// EntityDesignDraft 是首版或修订的共享编辑草稿，首版基线为空。
 type EntityDesignDraft struct {
 	EntityID      int64      `gorm:"primaryKey;autoIncrement:false" json:"entity_id"`
-	BaseVersionID int64      `json:"base_version_id"`
+	BaseVersionID int64      `gorm:"default:null" json:"base_version_id"`
 	Revision      int64      `json:"revision"`
 	DesignJSON    JSONObject `gorm:"type:jsonb" json:"design_json"`
 	Source        string     `json:"source"`

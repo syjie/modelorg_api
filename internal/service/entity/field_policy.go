@@ -3,6 +3,7 @@ package entity
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"modelorg-api/internal/formula"
 	"modelorg-api/internal/model"
@@ -444,15 +445,14 @@ func validateQueryFieldAccess(
 			return ErrNoPermission
 		}
 	}
-	name := sort
-	if len(name) > 0 && name[0] == '-' {
-		name = name[1:]
-	}
-	if _, exists := known[name]; exists && !visibility.CanRead(name) {
-		return ErrNoPermission
-	}
-	if name == "title" && titleRestricted {
-		return ErrNoPermission
+	for _, raw := range strings.Split(sort, ",") {
+		name := strings.TrimPrefix(raw, "-")
+		if _, exists := known[name]; exists && !visibility.CanRead(name) {
+			return ErrNoPermission
+		}
+		if name == "title" && titleRestricted {
+			return ErrNoPermission
+		}
 	}
 	return nil
 }
@@ -478,5 +478,11 @@ func removeRestrictedFields(
 		delete(row, field.Field)
 		delete(row, field.Field+"_id")
 		delete(row, field.Field+"_title")
+		if labels, ok := row["__organization_labels"].(map[string]any); ok {
+			delete(labels, field.Field)
+		}
+		if refs, ok := row["__lookup_references"].(map[string]any); ok {
+			delete(refs, field.Field)
+		}
 	}
 }

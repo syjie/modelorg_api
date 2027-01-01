@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"modelorg-api/internal/audit"
@@ -21,9 +22,10 @@ var ErrDesignDraftRequired = errors.New("实体已启用版本管理，请在设
 // DesignSnapshot 汇集可独立编辑、比较与发布的实体元数据。
 type DesignSnapshot struct {
 	EntityDetail
-	Edits       map[string]designEdit    `json:"edits,omitempty"`
-	FieldACLs   []model.EntityFieldAcl   `json:"field_acls"`
-	UniqueRules []model.EntityUniqueRule `json:"unique_rules"`
+	Edits          map[string]designEdit    `json:"edits,omitempty"`
+	FieldACLs      []model.EntityFieldAcl   `json:"field_acls"`
+	UniqueRules    []model.EntityUniqueRule `json:"unique_rules"`
+	OwnedSubtables []OwnedSubtableDesign    `json:"owned_subtables,omitempty"`
 }
 
 type designEdit struct {
@@ -43,6 +45,16 @@ func (conflict *DraftConflict) Error() string {
 }
 
 type publishDesignKey struct{}
+type atomicDesignWriteKey struct{}
+
+func applyingDesignSnapshot(tx *gorm.DB, id int64) *gorm.DB {
+	tx = publishingDesign(tx, id)
+	return tx.WithContext(context.WithValue(tx.Statement.Context, atomicDesignWriteKey{}, id))
+}
+func applyingCompleteDesign(tx *gorm.DB, id int64) bool {
+	value, _ := tx.Statement.Context.Value(atomicDesignWriteKey{}).(int64)
+	return value == id
+}
 
 func publishingDesign(tx *gorm.DB, id int64) *gorm.DB {
 	return tx.WithContext(context.WithValue(tx.Statement.Context, publishDesignKey{}, id))
@@ -53,15 +65,21 @@ func lockLiveDesignWrite(tx *gorm.DB, id int64) error {
 		return err
 	}
 	var current model.Entity
-	if err := tx.Select("id", "published_version_id").First(&current, id).Error; err != nil {
+	if err := tx.Select("id", "published_version_id", "owner_entity_id").First(&current, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrEntityNotFound
 		}
 		return err
 	}
 	publishing, _ := tx.Statement.Context.Value(publishDesignKey{}).(int64)
-	if current.PublishedVersionID != nil && publishing != id {
-		return ErrDesignDraftRequired
+	if publishing != id {
+		draft, err := GetDesignDraft(tx, id)
+		if err != nil {
+			return err
+		}
+		if current.PublishedVersionID != nil || draft != nil || current.OwnerEntityID != nil {
+			return ErrDesignDraftRequired
+		}
 	}
 	return nil
 }
@@ -80,6 +98,10 @@ func currentDesignSnapshot(tx *gorm.DB, id int64) (*DesignSnapshot, error) {
 		return nil, err
 	}
 	snapshot.UniqueRules, err = ListUniqueRules(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.OwnedSubtables, err = currentOwnedSubtables(tx, &snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -114,14 +136,24 @@ func GetDesignDraft(db *gorm.DB, id int64) (*model.EntityDesignDraft, error) {
 // CheckDesignManager 验证系统私有实体的流程管理权限。
 func CheckDesignManager(db *gorm.DB, id, uid int64, super bool) error {
 	var current model.Entity
-	if err := db.Select("id", "is_system").First(&current, id).Error; err != nil {
+	if err := db.Select("id", "status", "is_system", "owner_entity_id").First(&current, id).Error; err != nil {
 		return err
+	}
+	if current.OwnerEntityID != nil {
+		if ownerDesignID(db) == *current.OwnerEntityID {
+			return nil
+		}
+		return ErrNoPermission
 	}
 	if !current.IsSystem {
 		return nil
 	}
 	var owners []model.FlowDefinition
-	if err := db.Select("id", "create_uid").Where("entity_id = ? AND form_mode = ? AND status = ?", id, model.FlowFormModeSelf, model.FlowStatusPublished).Find(&owners).Error; err != nil {
+	ownerStatus := model.FlowStatusPublished
+	if current.Status == model.EntityStatusDraft {
+		ownerStatus = model.FlowStatusDraft
+	}
+	if err := db.Select("id", "create_uid").Where("entity_id = ? AND form_mode = ? AND status = ?", id, model.FlowFormModeSelf, ownerStatus).Find(&owners).Error; err != nil {
 		return err
 	}
 	if len(owners) != 1 || (!super && owners[0].CreateUID != uid) {
@@ -151,8 +183,8 @@ func OpenManagedDesignDraft(db *gorm.DB, id, uid int64, super bool) (*model.Enti
 			return err
 		}
 		current := snapshot.Entity
-		if current.Status != model.EntityStatusPublished {
-			return errors.New("仅支持已发布实体")
+		if current.Status == model.EntityStatusOffline {
+			return errors.New("请先启用实体后再编辑设计")
 		}
 		if err := CheckDesignManager(tx, id, uid, super); err != nil {
 			return err
@@ -164,6 +196,16 @@ func OpenManagedDesignDraft(db *gorm.DB, id, uid int64, super bool) (*model.Enti
 		metadata, err := designMetadata(snapshot)
 		if err != nil {
 			return err
+		}
+		if current.Status == model.EntityStatusDraft {
+			if current.Version != 0 || current.PublishedVersionID != nil {
+				return ErrVersionConflict
+			}
+			result = &model.EntityDesignDraft{EntityID: id, Revision: 1, Source: "initial", UpdateUID: uid, DesignJSON: metadata}
+			if err := tx.Omit("BaseVersionID").Create(result).Error; err != nil {
+				return err
+			}
+			return audit.Record(tx, result.TableName(), id, model.LogEventAdd, "revision", "", "1", uid)
 		}
 		if current.PublishedVersionID == nil {
 			version := model.EntityDesignVersion{EntityID: id, VersionNo: current.Version, Source: "baseline", CreateUID: uid, DesignJSON: metadata}
@@ -195,14 +237,43 @@ func SaveDesignDraft(db *gorm.DB, id, uid, expected int64, snapshot DesignSnapsh
 	return saveDesignDraft(db, id, uid, expected, snapshot, "edit")
 }
 
+func draftMatchesEntity(current *model.Entity, draft *model.EntityDesignDraft) bool {
+	if draft.BaseVersionID == 0 {
+		return current.Status == model.EntityStatusDraft && current.Version == 0 && current.PublishedVersionID == nil
+	}
+	return current.Status == model.EntityStatusPublished && current.PublishedVersionID != nil && *current.PublishedVersionID == draft.BaseVersionID
+}
+
 func saveDesignDraft(db *gorm.DB, id, uid, expected int64, snapshot DesignSnapshot, source string) (*model.EntityDesignDraft, error) {
 	if snapshot.Entity == nil || snapshot.Entity.ID != id || expected < 1 {
 		return nil, errors.New("草稿实体或修订号无效")
 	}
 	var saved *model.EntityDesignDraft
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := LockEntityDesign(tx, id); err != nil {
-			return err
+		targets := map[int64]bool{id: true}
+		for _, relation := range snapshot.Relations {
+			if relation.TargetEntityID > 0 {
+				targets[relation.TargetEntityID] = true
+			}
+		}
+		ids := make([]int64, 0, len(targets))
+		for target := range targets {
+			ids = append(ids, target)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, target := range ids {
+			if err := LockEntityDesign(tx, target); err != nil {
+				return err
+			}
+			if target != id {
+				var count int64
+				if err := tx.Model(&model.Entity{}).Where("id = ?", target).Count(&count).Error; err != nil {
+					return err
+				}
+				if count == 0 {
+					return ErrRelationTarget
+				}
+			}
 		}
 		draft, err := GetDesignDraft(tx, id)
 		if err != nil {
@@ -218,14 +289,31 @@ func saveDesignDraft(db *gorm.DB, id, uid, expected int64, snapshot DesignSnapsh
 		if err := tx.First(&current, id).Error; err != nil {
 			return err
 		}
-		if current.PublishedVersionID == nil || *current.PublishedVersionID != draft.BaseVersionID {
+		if current.OwnerEntityID != nil && ownerDesignID(tx) != *current.OwnerEntityID {
+			return ErrNoPermission
+		}
+		if !draftMatchesEntity(&current, draft) {
 			return ErrVersionConflict
 		}
 		if current.APIName != snapshot.Entity.APIName {
-			return errors.New("禁止直接修改实体编码")
+			if draft.BaseVersionID != 0 {
+				return ErrAPINameImmutable
+			}
+			if err := renameInitialEntity(tx, &current, uid, snapshot.Entity.APIName); err != nil {
+				return err
+			}
 		}
+		// Lifecycle, ownership and version pointers belong to the server.
+		candidate := snapshot.Entity
+		current.Name, current.TitleField, current.Remark = candidate.Name, candidate.TitleField, candidate.Remark
+		current.AclMode, current.AclUIDJSON, current.FieldAclEnabled = candidate.AclMode, candidate.AclUIDJSON, candidate.FieldAclEnabled
+		current.LabelsJSON = candidate.LabelsJSON
+		snapshot.Entity = &current
 		prior, err := decodeDesignSnapshot(draft.DesignJSON)
 		if err != nil {
+			return err
+		}
+		if err := saveOwnedSubtables(tx, uid, &current, prior, &snapshot, source); err != nil {
 			return err
 		}
 		snapshot.Edits = prior.Edits
@@ -253,7 +341,7 @@ func saveDesignDraft(db *gorm.DB, id, uid, expected int64, snapshot DesignSnapsh
 		if write.RowsAffected != 1 {
 			return ErrVersionConflict
 		}
-		for _, key := range []string{"entity", "fields", "relations", "layouts", "acls", "field_acls", "rules", "unique_rules"} {
+		for _, key := range []string{"entity", "fields", "relations", "layouts", "acls", "field_acls", "rules", "unique_rules", "owned_subtables"} {
 			if sameJSONValue(previous[key], next[key]) {
 				continue
 			}

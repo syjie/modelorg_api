@@ -240,6 +240,37 @@ func SaveFlowDraft(db *gorm.DB, actor Actor, id int64, input FlowDraftInput, res
 				}
 			}
 		}
+		if def.FormMode == model.FlowFormModeSelf {
+			if err := entity.LockEntityDesign(tx, def.EntityID); err != nil {
+				return err
+			}
+			live, err := entity.GetEntity(tx, def.EntityID)
+			if err != nil {
+				return err
+			}
+			design, err := draftInput(metadata)
+			if err != nil {
+				return err
+			}
+			specs, _, err := buildFormFieldSpecsForEntity(tx, def.EntityID, design.FormJSON)
+			if err != nil {
+				return err
+			}
+			managed := live.Entity.PublishedVersionID != nil
+			if !managed {
+				for _, spec := range specs {
+					if spec.EntityType == "signature" && spec.Props["signature_mode"] == "handwritten" {
+						managed = true
+						break
+					}
+				}
+			}
+			if managed {
+				if err := entity.SyncFlowPrivateDraft(tx, def.EntityID, actor.UID, actor.IsSuper, entitySyncSpecs(specs)); err != nil {
+					return err
+				}
+			}
+		}
 		next := *draft
 		next.DesignJSON, next.SourceVersionID = metadata, sourceID
 		next.UpdateUID, next.UpdateTime = actor.UID, time.Now()

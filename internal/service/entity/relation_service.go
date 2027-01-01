@@ -228,6 +228,7 @@ func PreviewRelationCandidatesForPrincipals(
 	for _, field := range source.Fields {
 		if field.ID == relation.FieldID && field.Type == "lookup" && field.Status == model.FieldStatusEnabled {
 			sourceCode = field.Field
+			sourceFields = append(sourceFields, lookupReferenceCodes(field)...)
 			break
 		}
 	}
@@ -243,6 +244,75 @@ func PreviewRelationCandidatesForPrincipals(
 			return nil, ErrNoPermission
 		}
 	}
+	return relationCandidatesForTarget(db, &relation, principals, keyword, page, limit, sourceFields...)
+}
+
+// PreviewDraftRelationCandidates 在指定草稿修订内查询已配置关联的授权候选。
+func PreviewDraftRelationCandidates(db *gorm.DB, entityID, relationID, revision int64, principal RelationPreviewPrincipal, keyword string, page, limit int, ownedChild ...int64) (*RelationCandidatePage, error) {
+	return PreviewDraftRelationCandidatesAs(db, entityID, relationID, revision, principal, 0, keyword, page, limit, ownedChild...)
+}
+
+// PreviewDraftRelationCandidatesAs checks the saved draft and selected identity
+// before reading live candidate records.
+func PreviewDraftRelationCandidatesAs(db *gorm.DB, entityID, relationID, revision int64, manager RelationPreviewPrincipal, identityUID int64, keyword string, page, limit int, ownedChild ...int64) (*RelationCandidatePage, error) {
+	var result *RelationCandidatePage
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := LockEntityDesign(tx, entityID); err != nil {
+			return err
+		}
+		draft, err := GetDesignDraft(tx, entityID)
+		if err != nil {
+			return err
+		}
+		if draft == nil {
+			return ErrDesignDraftRequired
+		}
+		if draft.Revision != revision {
+			return &DraftConflict{Current: *draft}
+		}
+		if err := CheckDesignManager(tx, entityID, manager.UID, manager.IsSuper); err != nil {
+			return err
+		}
+		snapshot, err := decodeDesignSnapshot(draft.DesignJSON)
+		if err != nil {
+			return err
+		}
+		principal, err := draftSimulationPrincipal(tx, manager, identityUID)
+		if err != nil {
+			return err
+		}
+		sourceID := entityID
+		if len(ownedChild) > 0 && ownedChild[0] > 0 {
+			snapshot, err = draftChildSnapshot(tx, snapshot, ownedChild[0], principal)
+			if err != nil {
+				return err
+			}
+			sourceID = ownedChild[0]
+		}
+		for _, relation := range snapshot.Relations {
+			if relation.ID != relationID || relation.EntityID != sourceID || relation.Type != "lookup" {
+				continue
+			}
+			for _, field := range snapshot.Fields {
+				if field.ID == relation.FieldID && field.EntityID == sourceID && field.Type == "lookup" && field.Status == model.FieldStatusEnabled {
+					policy, allowed, err := draftSnapshotPolicy(tx, snapshot, principal, "can_view")
+					if err != nil {
+						return err
+					}
+					if !allowed || !policy.CanRead(field.Field) {
+						return ErrNoPermission
+					}
+					result, err = relationCandidatesForTarget(tx, &relation, []RelationPreviewPrincipal{principal}, keyword, page, limit, lookupReferenceCodes(field)...)
+					return err
+				}
+			}
+		}
+		return ErrRelationNotFound
+	})
+	return result, err
+}
+
+func relationCandidatesForTarget(db *gorm.DB, relation *model.EntityRelation, principals []RelationPreviewPrincipal, keyword string, page, limit int, sourceFields ...string) (*RelationCandidatePage, error) {
 	target, err := GetEntity(db, relation.TargetEntityID)
 	if err != nil {
 		return nil, err
@@ -544,11 +614,19 @@ func validateLookupReferences(
 	if err := db.Where("entity_id = ? AND type = ?", e.ID, "lookup").Find(&relations).Error; err != nil {
 		return err
 	}
+	return validateLookupReferencesForRelations(db, relations, fields, uid, deptID, isSuper, values)
+}
+
+func validateLookupReferencesForRelations(db *gorm.DB, relations []model.EntityRelation, fields []model.EntityField,
+	uid, deptID int64, isSuper bool, values map[string]any) error {
 	fieldByID := make(map[int64]model.EntityField, len(fields))
 	for _, field := range fields {
 		fieldByID[field.ID] = field
 	}
 	for _, relation := range relations {
+		if relation.Type != "lookup" {
+			continue
+		}
 		field, exists := fieldByID[relation.FieldID]
 		if !exists || field.Status != model.FieldStatusEnabled {
 			continue
@@ -843,4 +921,14 @@ func ValidateRelationDesign(db *gorm.DB, detail *EntityDetail) []design.Issue {
 		}
 	}
 	return issues
+}
+
+// Reference fields are metadata on a lookup field, so no separate business
+// column is allocated for a live display node.
+func lookupReferenceCodes(field model.EntityField) []string {
+	codes, err := toStrSlice(field.PropsJSON["reference_fields"])
+	if err != nil {
+		return nil
+	}
+	return codes
 }

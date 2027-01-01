@@ -7,6 +7,7 @@ import (
 	"modelorg-api/internal/model"
 	"modelorg-api/internal/pkg/jsoncodec"
 	rulepkg "modelorg-api/internal/rules"
+	"modelorg-api/internal/service/system"
 
 	"gorm.io/gorm"
 )
@@ -32,6 +33,20 @@ func GetRuntimeEntity(
 	}
 	visibility := NewFieldVisibility(policy, detail.Fields)
 	filtered := *detail
+	// 元数据可通过流程菜单访问，独立记录操作仍必须具有实体菜单和对应角色权限。
+	filtered.RecordPermissions = map[string]bool{"can_view": false, "can_create": false, "can_edit": false, "can_delete": false}
+	if err := system.CheckRuntimeEntityAccess(db, system.Actor{UID: uid, IsSuper: isSuper}, entityID); err == nil {
+		filtered.RecordPermissions["can_view"] = true
+		for _, operation := range []string{"can_create", "can_edit", "can_delete"} {
+			err := CanAccessEntity(db, detail.Entity, uid, isSuper, operation)
+			if err != nil && !errors.Is(err, ErrNoPermission) {
+				return nil, err
+			}
+			filtered.RecordPermissions[operation] = err == nil
+		}
+	} else if !errors.Is(err, system.ErrRuntimeForbidden) {
+		return nil, err
+	}
 	entityCopy := *detail.Entity
 	if !EntityTitleReadable(policy, detail.Entity, detail.Fields) {
 		entityCopy.TitleField = ""

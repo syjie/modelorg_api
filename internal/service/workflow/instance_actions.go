@@ -41,6 +41,29 @@ func actionRecordExpectTime(record map[string]any, override any) any {
 	return record["update_time"]
 }
 
+// syncInstanceRecordTitle 在流程保存或提交时刷新自定义主字段派生的申请标题。
+func syncInstanceRecordTitle(tx *gorm.DB, actor Actor, inst *model.FlowInstance, ed *entity.EntityDetail, record map[string]any) error {
+	if inst.RecordID <= 0 || ed.Entity.TitleField == "" || ed.Entity.TitleField == "title" {
+		return nil
+	}
+	title := strings.TrimSpace(toStrValue(record["title"]))
+	if title == "" {
+		def, err := loadDefinitionByID(tx, inst.FlowID)
+		if err != nil {
+			return err
+		}
+		title = def.Name
+	}
+	if title == inst.Title {
+		return nil
+	}
+	oldTitle := inst.Title
+	inst.Title = title
+	return updateInstanceTx(tx, inst, actor, map[string]any{"title": title}, []fieldChange{
+		fieldChangeOf("title", oldTitle, title),
+	})
+}
+
 func loadInstanceNodesAndEntity(tx *gorm.DB, inst *model.FlowInstance) ([]FlowNodeDTO, *entity.EntityDetail, error) {
 	nodes, err := loadInstanceNodesSnapshotTx(tx, inst)
 	if err != nil {
@@ -74,7 +97,7 @@ func requireActionableTask(inst *model.FlowInstance, task *model.FlowTask, actor
 }
 
 // SubmitInstance 提交草稿实例。
-func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64) (*FlowInstanceDetail, error) {
+func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64, signatures ...map[string]any) (*FlowInstanceDetail, error) {
 	err := db.Transaction(func(tx *gorm.DB) error {
 		tx = apptime.WithDB(tx, apptime.FromDB(tx))
 		inst, err := lockInstanceByID(tx, instanceID)
@@ -108,8 +131,35 @@ func SubmitInstance(db *gorm.DB, actor Actor, instanceID int64) (*FlowInstanceDe
 		if !fillScopeAllows(fillCfg, actor.UID, actor.DeptID) {
 			return ErrFillScopeDenied
 		}
+		if ed.Entity.PublishedVersionID != nil {
+			var patch map[string]any
+			if len(signatures) > 0 {
+				patch = signatures[0]
+			}
+			if def.Type != model.FlowKindNormal && len(patch) != 0 {
+				start, err := FindStartNode(nodes)
+				if err != nil {
+					return err
+				}
+				permissions := nodeFieldPermissionMap(start)
+				for field := range patch {
+					if len(permissions) > 0 && permissions[field] != "E" {
+						return entity.ErrNoPermission
+					}
+				}
+			}
+			if err := entity.FinalizeDraftSignatures(tx, ed.Entity, ed.Fields, inst.RecordID, actor.UID, actor.DeptID, actor.IsSuper, patch); err != nil {
+				return err
+			}
+			if err := entity.FinalizeDeferredSerials(tx, ed, inst.RecordID, actor.UID, actor.DeptID, actor.IsSuper); err != nil {
+				return err
+			}
+		}
 		record, err := loadRecordForAction(tx, ed, inst, actor)
 		if err != nil {
+			return err
+		}
+		if err := syncInstanceRecordTitle(tx, actor, inst, ed, record); err != nil {
 			return err
 		}
 		if def.Type == model.FlowKindNormal {
@@ -240,6 +290,9 @@ func ApproveTask(db *gorm.DB, actor Actor, instanceID, taskID int64, in ApproveI
 			}
 			record, err = loadRecordForAction(tx, ed, inst, actor)
 			if err != nil {
+				return err
+			}
+			if err := syncInstanceRecordTitle(tx, actor, inst, ed, record); err != nil {
 				return err
 			}
 		}
@@ -577,6 +630,9 @@ func ResubmitInstance(db *gorm.DB, actor Actor, instanceID int64, in ResubmitInp
 			if err != nil {
 				return err
 			}
+		}
+		if err := syncInstanceRecordTitle(tx, actor, inst, ed, record); err != nil {
+			return err
 		}
 
 		if _, err := deactivateCurrentTasksTx(tx, actor, inst, true); err != nil {

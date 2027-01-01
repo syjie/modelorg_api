@@ -47,7 +47,7 @@ func entityViewListHandler(db *gorm.DB, asAdmin bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		entityID := pathID(c)
 		if !asAdmin {
-			if err := system.CheckRuntimeEntitySchemaAccess(db, systemActor(c), entityID); err != nil {
+			if err := entity.CheckRuntimeSchemaAccess(db, systemActor(c), entityID); err != nil {
 				entityErr(c, err)
 				return
 			}

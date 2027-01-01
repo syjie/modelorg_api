@@ -831,6 +831,9 @@ func simulationGeneratedTitle(
 	operation string,
 ) string {
 	if operation == "edit" {
+		if title, sync := updatedRecordTitle(detail.Entity, detail.Fields, values, sample); sync {
+			return title
+		}
 		if title, exists := sample["title"]; exists && !isEmpty(title) {
 			return toStr(title)
 		}

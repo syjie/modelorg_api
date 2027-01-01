@@ -346,6 +346,7 @@ func SaveUniqueRule(db *gorm.DB, uid, entityID int64, input UniqueRuleInput) (*m
 		if !errors.Is(duplicateErr, gorm.ErrRecordNotFound) {
 			return duplicateErr
 		}
+		publishing, _ := tx.Statement.Context.Value(publishDesignKey{}).(int64)
 		indexName := ""
 		if normalized.Enabled {
 			if e.Status == model.EntityStatusPublished {
@@ -360,12 +361,12 @@ func SaveUniqueRule(db *gorm.DB, uid, entityID int64, input UniqueRuleInput) (*m
 					)
 				}
 			}
-			if existingFound && existing.IndexName != "" {
+			if publishing != entityID && existingFound && existing.IndexName != "" {
 				if err := tx.Exec(fmt.Sprintf(`DROP INDEX IF EXISTS "%s"`, existing.IndexName)).Error; err != nil {
 					return err
 				}
 			}
-			if e.Status == model.EntityStatusPublished {
+			if publishing != entityID && e.Status == model.EntityStatusPublished {
 				if err := tx.Exec(uniqueIndexSQL(&e, normalized, items)).Error; err != nil {
 					var pgErr *pgconn.PgError
 					if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -375,7 +376,7 @@ func SaveUniqueRule(db *gorm.DB, uid, entityID int64, input UniqueRuleInput) (*m
 				}
 			}
 			indexName = uniqueRuleIndexName(entityID, normalized.RuleKey)
-		} else if existingFound && existing.IndexName != "" {
+		} else if publishing != entityID && existingFound && existing.IndexName != "" {
 			if err := tx.Exec(fmt.Sprintf(`DROP INDEX IF EXISTS "%s"`, existing.IndexName)).Error; err != nil {
 				return err
 			}
@@ -454,7 +455,8 @@ func DeleteUniqueRule(db *gorm.DB, uid, entityID, ruleID int64) error {
 			}
 			return err
 		}
-		if rule.IndexName != "" {
+		publishing, _ := tx.Statement.Context.Value(publishDesignKey{}).(int64)
+		if publishing != entityID && rule.IndexName != "" {
 			if err := tx.Exec(fmt.Sprintf(`DROP INDEX IF EXISTS "%s"`, rule.IndexName)).Error; err != nil {
 				return err
 			}

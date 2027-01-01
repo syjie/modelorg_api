@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,7 +15,10 @@ import (
 
 	"modelorg-api/internal/audit"
 	"modelorg-api/internal/model"
+	"modelorg-api/internal/service/entity"
+	"modelorg-api/internal/service/system"
 
+	"github.com/gabriel-vasile/mimetype"
 	"gorm.io/gorm"
 )
 
@@ -244,6 +245,9 @@ func DeleteAttachment(db *gorm.DB, uid int64, isSuper bool, id int64) error {
 			}
 			return err
 		}
+		if a.RecordID > 0 {
+			return fmt.Errorf("%w：已绑定业务记录的附件须从记录中移除", ErrForbidden)
+		}
 		if !isSuper && a.UploadUID != uid {
 			return fmt.Errorf("%w：仅上传者或超管可删除附件", ErrForbidden)
 		}
@@ -332,23 +336,12 @@ func generateStoredName(ext string) (string, error) {
 	return name, nil
 }
 
-func resolveAttachmentMime(declared, filePath string) string {
-	if declared != "" {
-		if mt, _, err := mime.ParseMediaType(declared); err == nil && mt != "" && mt != "application/octet-stream" {
-			return mt
-		}
-	}
-	f, err := os.Open(filePath)
+func resolveAttachmentMime(_ string, filePath string) string {
+	detected, err := mimetype.DetectFile(filePath)
 	if err != nil {
 		return "application/octet-stream"
 	}
-	defer f.Close()
-	buf := make([]byte, 512)
-	n, _ := f.Read(buf)
-	if n <= 0 {
-		return "application/octet-stream"
-	}
-	return http.DetectContentType(buf[:n])
+	return strings.SplitN(detected.String(), ";", 2)[0]
 }
 
 func safeJoin(dir, storagePath string) (string, error) {
@@ -385,4 +378,50 @@ func uniquePositiveIDs(ids []int64) []int64 {
 		out = append(out, id)
 	}
 	return out
+}
+
+// CheckAttachmentAccess reuses record and field authorization for metadata and bytes.
+func CheckAttachmentAccess(db *gorm.DB, attachment AttachmentDTO, actor system.Actor, deptID int64) error {
+	if err := entity.CheckAttachmentReadAccess(db, model.Attachment{
+		ID: attachment.ID, EntityID: attachment.EntityID, RecordID: attachment.RecordID, UploadUID: attachment.UploadUID,
+	}, actor, deptID); err != nil {
+		if errors.Is(err, entity.ErrNoPermission) || errors.Is(err, entity.ErrRecordNotFound) || errors.Is(err, entity.ErrEntityNotFound) || errors.Is(err, system.ErrRuntimeForbidden) {
+			return ErrForbidden
+		}
+		return err
+	}
+	return nil
+}
+
+// CheckAttachmentUpload verifies any client supplied target context.
+func CheckAttachmentUpload(db *gorm.DB, actor system.Actor, deptID, entityID, recordID int64) error {
+	if entityID == 0 {
+		if recordID != 0 {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if err := entity.CheckRuntimeSchemaAccess(db, actor, entityID); err != nil {
+		return err
+	}
+	detail, err := entity.GetEntity(db, entityID)
+	if err != nil {
+		return err
+	}
+	operation := "can_create"
+	if recordID != 0 {
+		operation = "can_edit"
+	}
+	if err := entity.CanAccessEntity(db, detail.Entity, actor.UID, actor.IsSuper, operation); err != nil {
+		if recordID != 0 || !errors.Is(err, entity.ErrNoPermission) {
+			return err
+		}
+		if err := entity.CanAccessEntity(db, detail.Entity, actor.UID, actor.IsSuper, "can_edit"); err != nil {
+			return err
+		}
+	}
+	if recordID != 0 {
+		_, err = entity.GetRecord(db, detail.Entity, detail.Fields, detail.Relations, recordID, actor.UID, deptID, actor.IsSuper)
+	}
+	return err
 }

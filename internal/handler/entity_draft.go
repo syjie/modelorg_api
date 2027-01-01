@@ -18,6 +18,50 @@ func registerEntityDraftRoutes(admin *gin.RouterGroup, db *gorm.DB) {
 			ctx.Abort()
 		}
 	})
+	admin.POST("/:id/draft/copy", func(ctx *gin.Context) {
+		var input struct {
+			Name    string `json:"name"`
+			APIName string `json:"api_name"`
+		}
+		if err := bindJSONUseNumber(ctx, &input); err != nil {
+			response.Error(ctx, 400, err.Error())
+			return
+		}
+		u := cur(ctx)
+		result, err := entity.CopySavedDesign(db, pathID(ctx), u.UID, u.IsSuper, input.Name, input.APIName)
+		if err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, result)
+	})
+	admin.POST("/:id/draft/discard", func(ctx *gin.Context) {
+		var input struct {
+			ExpectedRevision int64 `json:"expected_revision"`
+		}
+		if err := bindJSONUseNumber(ctx, &input); err != nil || input.ExpectedRevision < 1 {
+			response.Error(ctx, 400, "缺少草稿修订号")
+			return
+		}
+		result, err := entity.DiscardDesignRevision(db, cur(ctx).UID, pathID(ctx), input.ExpectedRevision)
+		if err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, result)
+	})
+	admin.DELETE("/:id/draft", func(ctx *gin.Context) {
+		revision, err := strconv.ParseInt(ctx.Query("expected_revision"), 10, 64)
+		if err != nil || revision < 0 {
+			response.Error(ctx, 400, "缺少草稿修订号")
+			return
+		}
+		if err := entity.DeleteInitialDesign(db, cur(ctx).UID, pathID(ctx), revision); err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, gin.H{"deleted": true})
+	})
 	admin.POST("/:id/draft/import", func(ctx *gin.Context) {
 		filename, file, cleanup, ok := openDefinitionImportFile(ctx)
 		if !ok {
@@ -35,6 +79,65 @@ func registerEntityDraftRoutes(admin *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		response.OK(ctx, item)
+	})
+	admin.POST("/:id/draft/simulate", func(ctx *gin.Context) {
+		var input entity.DraftSimulationInput
+		if err := bindJSONUseNumber(ctx, &input); err != nil || input.ExpectedRevision < 1 {
+			response.Error(ctx, 400, "草稿修订号或试填数据无效")
+			return
+		}
+		u := cur(ctx)
+		result, err := entity.SimulateDesignDraft(db, pathID(ctx), entity.SimulationActor{UID: u.UID, DeptID: u.DeptID, IsSuper: u.IsSuper}, input)
+		if err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, result)
+	})
+	admin.GET("/:id/draft/fields/:fieldId/organization-options", func(ctx *gin.Context) {
+		revision, err := strconv.ParseInt(ctx.Query("expected_revision"), 10, 64)
+		fieldID, fieldErr := strconv.ParseInt(ctx.Param("fieldId"), 10, 64)
+		identityUID, identityErr := queryOptionalPositiveInt64(ctx, "identity_uid")
+		childID, childErr := queryOptionalPositiveInt64(ctx, "child_id")
+		if err != nil || fieldErr != nil || identityErr != nil || childErr != nil || revision < 1 || fieldID == 0 {
+			response.Error(ctx, 400, "修订号、字段或身份无效")
+			return
+		}
+		u := cur(ctx)
+		result, err := entity.DraftOrganizationOptions(db, entity.RelationPreviewPrincipal{UID: u.UID, DeptID: u.DeptID, IsSuper: u.IsSuper}, pathID(ctx), fieldID, revision, identityUID, childID)
+		if err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, result)
+	})
+	admin.GET("/:id/draft/relations/:relationId/candidates", func(ctx *gin.Context) {
+		revision, err := strconv.ParseInt(ctx.Query("expected_revision"), 10, 64)
+		relationID, relationErr := strconv.ParseInt(ctx.Param("relationId"), 10, 64)
+		if err != nil || relationErr != nil || revision < 1 || relationID == 0 {
+			response.Error(ctx, 400, "草稿修订号或关联标识无效")
+			return
+		}
+		page, _ := strconv.Atoi(ctx.DefaultQuery("page", "1"))
+		limit, _ := strconv.Atoi(ctx.DefaultQuery("limit", "50"))
+		childID, err := queryOptionalPositiveInt64(ctx, "owned_child_id")
+		if err != nil {
+			response.Error(ctx, 400, err.Error())
+			return
+		}
+		identityUID, err := queryOptionalPositiveInt64(ctx, "identity_uid")
+		if err != nil {
+			response.Error(ctx, 400, err.Error())
+			return
+		}
+		u := cur(ctx)
+		result, err := entity.PreviewDraftRelationCandidatesAs(db, pathID(ctx), relationID, revision,
+			entity.RelationPreviewPrincipal{UID: u.UID, DeptID: u.DeptID, IsSuper: u.IsSuper}, identityUID, ctx.Query("keyword"), page, limit, childID)
+		if err != nil {
+			entityErr(ctx, err)
+			return
+		}
+		response.OK(ctx, result)
 	})
 	admin.GET("/:id/draft", func(ctx *gin.Context) {
 		item, err := entity.GetDesignDraft(db, pathID(ctx))

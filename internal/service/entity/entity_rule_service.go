@@ -276,7 +276,7 @@ func validateEntityRuleSetWithFlowWriters(
 
 // IsRuleWritableField 判断字段是否允许由实体规则赋值或清空。
 func IsRuleWritableField(field model.EntityField) bool {
-	if field.IsSystem || IsComputedField(field) {
+	if field.IsSystem || field.Type == "signature" || IsComputedField(field) {
 		return false
 	}
 	fieldType := field.Type
@@ -364,7 +364,7 @@ func applyEntityRulesWithVariables(
 		if policy.Restricts {
 			visible = visibility.CanRead(field.Field)
 		}
-		if readonly || !IsRuleWritableField(field) {
+		if readonly || (field.Type != "signature" && !IsRuleWritableField(field)) {
 			readonly = true
 		}
 		required := ruleBool(field.ValidateJSON, "required") ||
