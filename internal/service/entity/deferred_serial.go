@@ -87,6 +87,9 @@ func finalizeRecordSerials(tx *gorm.DB, entity *model.Entity, fields []model.Ent
 		updates[field.Field] = number
 		if entity.TitleField == field.Field {
 			updates["title"] = number
+			if err := audit.Record(tx, table, id, model.LogEventUpdate, "title", toStr(row["title"]), number, uid); err != nil {
+				return err
+			}
 		}
 		if err := audit.Record(tx, table, id, model.LogEventUpdate, field.Field, "", fmt.Sprint(number), uid); err != nil {
 			return err

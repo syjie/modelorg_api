@@ -47,6 +47,10 @@ func applyEntityKeyword(db, query *gorm.DB, e *model.Entity, fields []model.Enti
 			if !EntityTitleReadable(policy, e, fields) {
 				continue
 			}
+			// 兼容修复前保存的记录，允许按已授权实际主字段检索。
+			if field, exists := byCode[e.TitleField]; e.TitleField != "title" && exists && entitySearchable(field) && visibility.CanRead(field.Field) {
+				conditions = append(conditions, clause.Expr{SQL: "? ILIKE ?", Vars: []any{clause.Column{Name: field.Field}, "%" + keyword + "%"}})
+			}
 		} else {
 			field, exists := byCode[code]
 			if !exists || !entitySearchable(field) || !visibility.CanRead(code) {

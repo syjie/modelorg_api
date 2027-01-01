@@ -250,6 +250,26 @@ func TestRecordRequiredAndDefaultsAgainstPostgres(t *testing.T) {
 		if tagCount != 2 || !momentNotNullAfter {
 			return fmt.Errorf("array/datetime update = tags:%d moment:%v", tagCount, momentNotNullAfter)
 		}
+		e.TitleField = "name"
+		if err := UpdateRecord(tx, e, fields, 7, 12, true, id, map[string]any{"name": "打印纸A4", "title": "旧标题"}, recordVersion()); err != nil {
+			return err
+		}
+		var savedTitle string
+		if err := tx.Table(table).Where("id = ?", id).Pluck("title", &savedTitle).Error; err != nil {
+			return err
+		}
+		if savedTitle != "打印纸A4" {
+			return fmt.Errorf("updated record title = %q, want 打印纸A4", savedTitle)
+		}
+		if err := UpdateRecordByAutomation(tx, e, fields, 7, 12, true, id, map[string]any{"name": "会议室打印纸"}); err != nil {
+			return err
+		}
+		if err := tx.Table(table).Where("id = ?", id).Pluck("title", &savedTitle).Error; err != nil {
+			return err
+		}
+		if savedTitle != "会议室打印纸" {
+			return fmt.Errorf("automated record title = %q", savedTitle)
+		}
 		return rollback
 	})
 	if err != nil && !errors.Is(err, rollback) {

@@ -248,6 +248,10 @@ func CreateInstance(db *gorm.DB, actor Actor, flowID int64, in CreateInstanceInp
 				title = strings.TrimSpace(toStrValue(row["title"]))
 			}
 		}
+		// 自定义主字段是流程申请名称的来源，系统标题模式保留独立标题。
+		if ed.Entity.TitleField != "" && ed.Entity.TitleField != "title" {
+			title = strings.TrimSpace(toStrValue(record["title"]))
+		}
 		if title == "" {
 			title = def.Name
 		}
@@ -695,6 +699,7 @@ func GetInstanceDetail(db *gorm.DB, actor Actor, id int64) (*FlowInstanceDetail,
 			DueTime:      t.DueTime,
 			UrgedCount:   t.UrgedCount,
 			IsCurrent:    t.IsCurrent,
+			Round:        t.Version,
 			BranchID:     t.BranchID,
 			HandleTime:   t.HandleTime,
 			CreateTime:   t.CreateTime,

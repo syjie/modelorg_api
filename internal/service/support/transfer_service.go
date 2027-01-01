@@ -50,6 +50,7 @@ type ImportResult struct {
 	Success   int            `json:"success"`
 	Failed    []ImportFailed `json:"failed"`
 	RecordIDs []int64        `json:"record_ids"`
+	RetryCSV  string         `json:"retry_csv,omitempty"`
 }
 
 type exportColumn struct {
@@ -200,6 +201,7 @@ func ImportEntity(db *gorm.DB, entityID, uid, deptID int64, isSuper bool, filena
 		return nil, err
 	}
 	result := &ImportResult{Failed: make([]ImportFailed, 0), RecordIDs: make([]int64, 0)}
+	failedRows := [][]string{headers}
 	for _, row := range rows {
 		dataMap, hasValue, parseErr := parseImportRow(plan, row.Cells, uid, deptID)
 		if !hasValue && parseErr == nil {
@@ -208,15 +210,25 @@ func ImportEntity(db *gorm.DB, entityID, uid, deptID int64, isSuper bool, filena
 		result.Total++
 		if parseErr != nil {
 			result.Failed = append(result.Failed, ImportFailed{Row: row.Row, Error: parseErr.Error()})
+			failedRows = append(failedRows, row.Cells)
 			continue
 		}
 		id, createErr := entity.CreateRecord(db, detail.Entity, detail.Fields, uid, deptID, isSuper, dataMap)
 		if createErr != nil {
 			result.Failed = append(result.Failed, ImportFailed{Row: row.Row, Error: createErr.Error()})
+			failedRows = append(failedRows, row.Cells)
 			continue
 		}
 		result.Success++
 		result.RecordIDs = append(result.RecordIDs, id)
+	}
+	if len(result.Failed) > 0 {
+		var buffer bytes.Buffer
+		writer := csv.NewWriter(&buffer)
+		if err := writer.WriteAll(failedRows); err != nil {
+			return nil, err
+		}
+		result.RetryCSV = buffer.String()
 	}
 	return result, nil
 }

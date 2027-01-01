@@ -212,6 +212,7 @@ type FlowTaskDTO struct {
 	DueTime      *time.Time `json:"due_time"`
 	UrgedCount   int        `json:"urged_count"`
 	IsCurrent    bool       `json:"is_current"`
+	Round        int        `json:"round"`
 	BranchID     int64      `json:"branch_id"`
 	HandleTime   *time.Time `json:"handle_time"`
 	CreateTime   time.Time  `json:"create_time"`

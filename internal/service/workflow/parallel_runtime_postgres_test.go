@@ -49,7 +49,7 @@ func TestPairedParallelFlowCompletesJoinOnceAndRejectCancelsSiblingsAgainstPostg
 
 		source, err := entity.CreateEntity(tx, admin.ID, entity.CreateInput{
 			Name: "并行测试来源", APIName: fmt.Sprintf("parallel_source_%d", suffix),
-			AclMode: model.AclModeAll,
+			AclMode: model.AclModeAll, TitleField: "memo",
 		})
 		if err != nil {
 			return err
@@ -550,7 +550,7 @@ func TestPairedParallelFlowCompletesJoinOnceAndRejectCancelsSiblingsAgainstPostg
 			return fmt.Errorf("canceled execution = %+v", canceledExecution)
 		}
 		resubmitted, err := ResubmitInstance(
-			tx, applicantActor, second.Instance.ID, ResubmitInput{},
+			tx, applicantActor, second.Instance.ID, ResubmitInput{Fields: map[string]any{"memo": "修订后的并行申请"}},
 		)
 		if err != nil {
 			return err
@@ -558,6 +558,14 @@ func TestPairedParallelFlowCompletesJoinOnceAndRejectCancelsSiblingsAgainstPostg
 		if resubmitted.Instance.Version != second.Instance.Version+1 ||
 			len(resubmitted.CurrentTasks) != 2 {
 			return fmt.Errorf("resubmitted parallel instance = %+v", resubmitted.Instance)
+		}
+		if resubmitted.Instance.Title != "修订后的并行申请" || resubmitted.Record["title"] != "修订后的并行申请" {
+			return fmt.Errorf("resubmitted record and instance titles = %q / %v", resubmitted.Instance.Title, resubmitted.Record["title"])
+		}
+		for _, task := range resubmitted.CurrentTasks {
+			if task.Round != resubmitted.Instance.Version {
+				return fmt.Errorf("current task round = %d, instance version = %d", task.Round, resubmitted.Instance.Version)
+			}
 		}
 		runningBatches := 0
 		for _, batch := range resubmitted.ForkBatches {

@@ -410,6 +410,10 @@ func simulationTitleOf(
 		if value, exists := values[entityRow.TitleField]; exists && !simulationEmptyValue(value) {
 			return toStrValue(value)
 		}
+		if value := values["title"]; !simulationEmptyValue(value) {
+			return toStrValue(value)
+		}
+		return ""
 	}
 	if value, exists := values["title"]; exists && !simulationEmptyValue(value) {
 		return toStrValue(value)

@@ -377,6 +377,7 @@ type EntityDetail struct {
 	Acls                  []model.EntityAcl      `json:"acls"`
 	Rules                 []rules.Rule           `json:"rules,omitempty"`
 	EnabledCount          int                    `json:"enabled_count"`
+	RecordPermissions     map[string]bool        `json:"record_permissions,omitempty"`
 }
 
 // GetEntity 实体详情。

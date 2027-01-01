@@ -181,7 +181,11 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				insert[k] = vv
 			}
 		}
-		insert["title"] = titleOf(values, fields, insert, e)
+		title := titleOf(values, fields, insert, e)
+		if len([]rune(title)) > 255 {
+			return ErrTitleTooLong
+		}
+		insert["title"] = title
 		insert["owner"] = uid
 		insert["owner_dept"] = deptID
 		insert["create_uid"] = uid
@@ -217,7 +221,7 @@ func CreateRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, uid,
 				break
 			}
 		}
-		if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", titleOf(values, fields, insert, e), uid); err != nil {
+		if err := audit.Record(tx, EntityTableName(e.APIName), recordID, model.LogEventAdd, "record", "", title, uid); err != nil {
 			return err
 		}
 		changeKey := fmt.Sprintf("create-%d", recordID)
@@ -483,6 +487,16 @@ func updateRecord(
 		updates, err := buildRecordUpdates(fields, effectivePatch)
 		if err != nil {
 			return err
+		}
+		if title, sync := updatedRecordTitle(e, fields, ruleValues, effectivePatch); sync {
+			if len([]rune(title)) > 255 {
+				return ErrTitleTooLong
+			}
+			if title != toStr(old["title"]) {
+				updates["title"] = title
+			} else {
+				delete(updates, "title")
+			}
 		}
 		dbUpdates := make(map[string]any, len(updates)+2)
 		for k, v := range updates {
@@ -1149,11 +1163,33 @@ func rejectDraftData(e *model.Entity) error {
 	return nil
 }
 
+// updatedRecordTitle 返回自定义标题应同步的新值。配置字段非空时优先；清空时使用本次显式标题或空值。
+func updatedRecordTitle(e *model.Entity, fields []model.EntityField, values, patch map[string]any) (string, bool) {
+	if e.TitleField == "" || e.TitleField == "title" {
+		return "", false
+	}
+	_, fieldUpdated := patch[e.TitleField]
+	_, titleUpdated := patch["title"]
+	if isEmpty(values[e.TitleField]) && !fieldUpdated && !titleUpdated {
+		return "", false
+	}
+	titleValues := cloneMap(values)
+	titleValues["title"] = patch["title"]
+	return titleOf(titleValues, fields, nil, e), true
+}
+
 func titleOf(data map[string]any, fields []model.EntityField, insert map[string]any, e *model.Entity) string {
 	if e.TitleField != "" && e.TitleField != "title" {
 		if v, ok := data[e.TitleField]; ok && !isEmpty(v) {
 			return toStr(v)
 		}
+		if v, ok := insert[e.TitleField]; ok && !isEmpty(v) {
+			return toStr(v)
+		}
+		if v := data["title"]; !isEmpty(v) {
+			return toStr(v)
+		}
+		return ""
 	}
 	if v, ok := data["title"]; ok && !isEmpty(v) {
 		return toStr(v)
