@@ -380,7 +380,9 @@ func PreviewFlowDesign(
 		ruleEvaluation, _, ruleErr = evaluateConvergentFormRules(
 			snapshot.entity,
 			visibleRules,
-			[]string{rules.TriggerSubmit},
+			// 试填应与发起/审批运行态一致：模拟页面加载、字段变更与提交，
+			// 不执行仅按钮触发的动作。正式写入仍保持提交规则入口。
+			[]string{rules.TriggerPageLoad, rules.TriggerFieldChange, rules.TriggerSubmit},
 			formulaConfigs,
 			ruleBase,
 			initialValues,

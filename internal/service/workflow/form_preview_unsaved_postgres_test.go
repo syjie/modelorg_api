@@ -132,8 +132,74 @@ func TestCalculatedControlServerWriteAndRejectUserInput(t *testing.T) {
 	if err != nil || fmt.Sprint(result["total"]) != "5000.02" {
 		t.Fatalf("server calculated result=%+v err=%v", result, err)
 	}
-	_, err = applyFormRules(nil, form, detail, policy, values, nil, map[string]string{"qty": "E", "price": "E", "total": "R"}, 1, 2, true)
+	// Node read-only is correct for a calculated control: the user cannot
+	// provide its value, but the authorized server formula must still run.
+	readOnlyNode := map[string]string{"qty": "E", "price": "E", "total": "R"}
+	result, err = applyFormRules(nil, form, detail, policy, values, nil, readOnlyNode, 1, 2, true)
+	if err != nil || fmt.Sprint(result["total"]) != "5000.02" {
+		t.Fatalf("read-only calculated control result=%+v err=%v", result, err)
+	}
+	if err := validateSubmittedFormCreate(form, detail, policy, readOnlyNode, map[string]any{"total": 1}); !errors.Is(err, entity.ErrNoPermission) {
+		t.Fatalf("forged read-only calculated control accepted: %v", err)
+	}
+	// Partial node permissions leave other fields visible and read-only.
+	result, err = applyFormRules(nil, form, detail, policy, values, nil, map[string]string{"qty": "E", "price": "E"}, 1, 2, true)
+	if err != nil || fmt.Sprint(result["total"]) != "5000.02" {
+		t.Fatalf("implicit read-only calculated control result=%+v err=%v", result, err)
+	}
+	_, err = applyFormRules(nil, form, detail, policy, values, nil, map[string]string{"qty": "E", "price": "E", "total": "H"}, 1, 2, true)
 	if !errors.Is(err, entity.ErrNoPermission) {
-		t.Fatalf("unauthorized formula write accepted: %v", err)
+		t.Fatalf("hidden node formula write accepted: %v", err)
+	}
+	restricted := entity.RuntimeFieldPolicy{Restricts: true, Access: map[string]string{"qty": entity.FieldAccessEdit, "price": entity.FieldAccessEdit, "total": entity.FieldAccessRead}}
+	_, err = applyFormRules(nil, form, detail, restricted, values, nil, readOnlyNode, 1, 2, false)
+	if !errors.Is(err, entity.ErrNoPermission) {
+		t.Fatalf("entity field policy bypassed: %v", err)
+	}
+}
+
+func TestPreviewUnsavedSelfFormInteractiveRulesAgainstPostgres(t *testing.T) {
+	tx := openAdvancedFlowTestDB(t).Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	user := model.User{Username: fmt.Sprintf("unsaved_rules_%d", time.Now().UnixNano()), Status: model.UserStatusEnabled, IsSuper: true}
+	if err := tx.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	actor := Actor{UID: user.ID, IsSuper: true}
+	flow, err := CreateDefinition(tx, actor, CreateDefinitionInput{Name: "未保存联动", FormMode: model.FlowFormModeSelf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	design := SaveDefinitionDesignInput{FormJSON: JSONMap{
+		"rule": []any{
+			map[string]any{"field": "kind", "title": "类型", "type": "input"},
+			map[string]any{"field": "reason", "title": "说明", "type": "input"},
+			map[string]any{"field": "button_only", "title": "按钮字段", "type": "input"},
+		},
+		"designer": map[string]any{"rules": []any{
+			map[string]any{"id": "special_note", "name": "特殊类型说明必填", "enabled": true, "priority": 10, "trigger": "field_change",
+				"when": map[string]any{"field": "kind", "op": "eq", "value": "special"},
+				"then": []any{map[string]any{"target": "reason", "action": "visible", "value": true}, map[string]any{"target": "reason", "action": "required", "value": true}},
+				"else": []any{map[string]any{"target": "reason", "action": "visible", "value": false}}},
+			map[string]any{"id": "button_only", "name": "仅按钮触发", "enabled": true, "priority": 20, "trigger": "button_click",
+				"when": map[string]any{"field": "kind", "op": "eq", "value": "special"},
+				"then": []any{map[string]any{"target": "button_only", "action": "required", "value": true}}},
+		}},
+	}}
+	for _, kind := range []string{"standard", "special"} {
+		result, err := PreviewFlowDesign(tx, actor, flow.Definition.ID, PreviewInput{DesignCheckInput: DesignCheckInput{SaveDefinitionDesignInput: design}, IdentityUID: user.ID, Operation: "can_create", TestData: map[string]any{"kind": kind}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := map[string]PreviewField{}
+		for _, field := range result.Fields {
+			fields[field.Field] = field
+		}
+		if fields["reason"].Visible != (kind == "special") || fields["reason"].Required != (kind == "special") || fields["button_only"].Required || result.Validation.Valid != (kind == "standard") {
+			t.Fatalf("preview %s: reason=%+v button=%+v validation=%+v", kind, fields["reason"], fields["button_only"], result.Validation)
+		}
 	}
 }

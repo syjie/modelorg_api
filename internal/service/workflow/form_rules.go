@@ -828,11 +828,18 @@ func formBaseStates(
 			editable = false
 		}
 		spec, bound := specByField[field.Field]
-		// A calculate control is never editable by users. Its configured form
-		// formula may write only when the underlying entity and node permit it.
+		// A calculate control is never editable by users. Node read-only keeps
+		// it visible but permits its configured server formula to persist.
+		// Unspecified node fields use the existing read-only fallback. Hidden
+		// node fields and entity-field access still take priority;
+		// validateSubmittedFormCreate/Update reject user-supplied formula values.
 		formulaCalculate := bound && spec.DesignType == "calculate" &&
 			field.Type == "number" && !field.IsSystem && !entity.IsComputedField(field) &&
 			formulaTargets[field.Field]
+		if formulaCalculate && visible && nodeAllowed[field.Field] != "H" &&
+			visibility.CanWrite(field.Field) {
+			editable = true
+		}
 		if field.Type != "signature" && !entity.IsRuleWritableField(field) && !formulaCalculate {
 			editable = false
 		}
