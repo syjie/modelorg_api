@@ -92,6 +92,19 @@ func appendLogTx(tx *gorm.DB, instanceID int64, action, nodeKey string, uid int6
 	}).Error
 }
 
+// appendConditionLogsTx 仅记录实际经过的条件节点，不把条件字段值或未选分支写入可见日志。
+func appendConditionLogsTx(tx *gorm.DB, instanceID int64, uid int64, transitions []transitionTrace) error {
+	for _, transition := range transitions {
+		if transition.NodeType != model.FlowNodeTypeCondition {
+			continue
+		}
+		if err := appendLogTx(tx, instanceID, "condition", transition.From, uid, "条件判断完成"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // notifyFlowMessageTx 在流程事务内给接收者写入一条站内消息（不给自己发）。
 func notifyFlowMessageTx(
 	tx *gorm.DB,

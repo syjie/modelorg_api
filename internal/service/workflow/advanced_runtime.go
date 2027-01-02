@@ -266,6 +266,9 @@ func advanceAdvancedBranchAtKeyTx(
 		if err != nil {
 			return err
 		}
+		if err := appendConditionLogsTx(tx, inst.ID, actor.UID, []transitionTrace{resolution.Trace}); err != nil {
+			return err
+		}
 		nextKey = resolution.NextNodeKey
 	}
 }

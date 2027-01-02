@@ -922,10 +922,14 @@ func startFlowTx(
 			writebackAction, logAction, content,
 		)
 	}
-	plan, err := PlanFromStart(nodes, record)
+	traversal, err := planFromStartWithTransitions(nodes, record)
 	if err != nil {
 		return err
 	}
+	if err := appendConditionLogsTx(tx, inst.ID, actor.UID, traversal.Transitions); err != nil {
+		return err
+	}
+	plan := traversal.Result
 	if err := createCCNodesTx(tx, actor, inst, plan.CCs, record); err != nil {
 		return err
 	}
@@ -1183,10 +1187,14 @@ func advanceAfterApprovalTx(
 	record map[string]any,
 ) error {
 	record = withFlowSystemFields(record, inst)
-	plan, err := PlanAfterNode(nodes, fromNodeKey, record)
+	traversal, err := planAfterNodeWithTransitions(nodes, fromNodeKey, record)
 	if err != nil {
 		return err
 	}
+	if err := appendConditionLogsTx(tx, inst.ID, actor.UID, traversal.Transitions); err != nil {
+		return err
+	}
+	plan := traversal.Result
 	if err := createCCNodesTx(tx, actor, inst, plan.CCs, record); err != nil {
 		return err
 	}

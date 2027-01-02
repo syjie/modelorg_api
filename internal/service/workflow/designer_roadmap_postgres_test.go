@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -555,6 +556,76 @@ func TestDesignerRoadmapAmountRoutesAgainstPostgres(t *testing.T) {
 		} else if completed.Instance.Status != model.FlowInstanceStatusApproved {
 			t.Fatalf("%+v unexpected status %v", sample, completed.Instance.Status)
 		}
+	}
+	// 缺少后续复核人时，审批失败必须原子回滚，不能留下已批准任务、意见或业务字段修改。
+	missing, err := CreateInstance(tx, applicant, flowID, CreateInstanceInput{Data: map[string]any{
+		"qty": 2, "price": "2500.01", "category": "standard",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingID, missingTaskID := missing.Instance.ID, missing.CurrentTasks[0].ID
+	if _, err := GetInstanceDetail(tx, reviewer, missingID); !errors.Is(err, ErrNoPermission) {
+		t.Fatalf("not-yet-assigned reviewer can read instance: %v", err)
+	}
+	if _, err := ApproveTask(tx, reviewer, missingID, missingTaskID, ApproveInput{}); !errors.Is(err, ErrTaskForbidden) {
+		t.Fatalf("unassigned reviewer can approve initial task: %v", err)
+	}
+	beforeMissing, err := GetInstanceDetail(tx, first, missingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCounts, err := simulationTableCounts(tx, main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestCountBefore int64
+	if err := tx.Model(&model.FlowActionRequest{}).Where("instance_id = ?", missingID).Count(&requestCountBefore).Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, err := ApproveTask(tx, first, missingID, missingTaskID, ApproveInput{
+			RequestID: "missing-reviewer-retry", Comment: "不应留下的意见", Fields: map[string]any{"internal_note": "不应写入"},
+		})
+		if !errors.Is(err, ErrNoApproverResolved) || !strings.Contains(err.Error(), "「复核」") {
+			t.Fatalf("missing reviewer message: %v", err)
+		}
+	}
+	afterMissing, err := GetInstanceDetail(tx, first, missingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCounts, err := simulationTableCounts(tx, main)
+	if err != nil || !maps.Equal(beforeCounts, afterCounts) {
+		t.Fatalf("failed approval side effects: %v -> %v, err=%v", beforeCounts, afterCounts, err)
+	}
+	var requestCountAfter int64
+	if err := tx.Model(&model.FlowActionRequest{}).Where("instance_id = ?", missingID).Count(&requestCountAfter).Error; err != nil {
+		t.Fatal(err)
+	}
+	if requestCountAfter != requestCountBefore ||
+		!reflect.DeepEqual(beforeMissing.Instance, afterMissing.Instance) ||
+		!reflect.DeepEqual(beforeMissing.Tasks, afterMissing.Tasks) ||
+		!reflect.DeepEqual(beforeMissing.Record, afterMissing.Record) ||
+		!reflect.DeepEqual(beforeMissing.Comments, afterMissing.Comments) ||
+		!reflect.DeepEqual(beforeMissing.Logs, afterMissing.Logs) {
+		t.Fatalf("failed approval changed instance, task, record, comment, log or request")
+	}
+	// 等于阈值时未进入复核，无复核人也应能够正常办结。
+	boundary, err := CreateInstance(tx, applicant, flowID, CreateInstanceInput{Data: map[string]any{
+		"qty": 2, "price": "2500", "category": "standard",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundary, err = ApproveTask(tx, first, boundary.Instance.ID, boundary.CurrentTasks[0].ID, ApproveInput{})
+	if err != nil || boundary.Instance.Status != model.FlowInstanceStatusApproved {
+		t.Fatalf("boundary without reviewer: %v", err)
+	}
+	if !slices.ContainsFunc(boundary.Logs, func(log FlowLogDTO) bool {
+		return log.Action == "condition" && log.NodeKey == "amount"
+	}) {
+		t.Fatal("missing condition decision log")
 	}
 	start := func() *FlowInstanceDetail {
 		t.Helper()

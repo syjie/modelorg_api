@@ -1185,7 +1185,11 @@ func resolveFormMemberApprovers(
 	}
 	ids = positiveIDs(ids)
 	if len(ids) == 0 {
-		return nil, fmt.Errorf("%w：节点 %s 的表单人员字段为空", ErrNoApproverResolved, node.NodeKey)
+		nodeLabel := strings.TrimSpace(node.Name)
+		if nodeLabel == "" {
+			nodeLabel = "未命名节点"
+		}
+		return nil, fmt.Errorf("%w：节点「%s」未填写有效的人员字段。请补充人员后重试；如果字段为只读，请联系发起人或流程管理员处理", ErrNoApproverResolved, nodeLabel)
 	}
 	return ids, nil
 }

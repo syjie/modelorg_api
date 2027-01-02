@@ -915,6 +915,13 @@ func TestParallelJoinReloadsCurrentRecordBeforeConditionRoutingAgainstPostgres(
 		if yesTaskCount != 1 || noTaskCount != 0 {
 			return fmt.Errorf("condition task counts = yes:%d no:%d", yesTaskCount, noTaskCount)
 		}
+		var conditionLogs []model.FlowLog
+		if err := tx.Where("instance_id = ? AND action = ?", instance.ID, "condition").Find(&conditionLogs).Error; err != nil {
+			return err
+		}
+		if len(conditionLogs) != 1 || conditionLogs[0].NodeKey != "check" || conditionLogs[0].Content != "条件判断完成" {
+			return fmt.Errorf("condition decision log = %+v", conditionLogs)
+		}
 		return rollback
 	})
 	if !errors.Is(err, rollback) {
