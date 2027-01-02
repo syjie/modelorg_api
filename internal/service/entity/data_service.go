@@ -627,6 +627,48 @@ func CanAccessRecord(
 	return nil
 }
 
+// resolveRecordAuditLabels runs only after record-level authorization. It adds
+// display names for the already-visible creator/updater IDs, not directory access.
+func resolveRecordAuditLabels(db *gorm.DB, rows []map[string]any) error {
+	names := map[int64]string{}
+	ids := make([]int64, 0)
+	for _, row := range rows {
+		for _, key := range []string{"create_uid", "update_uid"} {
+			id, err := toInt64Safe(row[key])
+			if err != nil || id <= 0 {
+				continue
+			}
+			if _, seen := names[id]; !seen {
+				names[id] = ""
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var users []model.User
+	if err := db.Select("id", "nickname").Where("id IN ?", ids).Find(&users).Error; err != nil {
+		return err
+	}
+	for _, user := range users {
+		names[user.ID] = user.Nickname
+	}
+	for _, row := range rows {
+		labels := map[string]string{}
+		for _, key := range []string{"create_uid", "update_uid"} {
+			id, err := toInt64Safe(row[key])
+			if err == nil && names[id] != "" {
+				labels[key] = names[id]
+			}
+		}
+		if len(labels) > 0 {
+			row["__record_system_labels"] = labels
+		}
+	}
+	return nil
+}
+
 // GetRecord 记录详情。
 func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relations []model.EntityRelation, recordID, uid, deptID int64, isSuper bool) (map[string]any, error) {
 	if err := CanAccessEntity(db, e, uid, isSuper, "can_view"); err != nil {
@@ -654,6 +696,9 @@ func GetRecord(db *gorm.DB, e *model.Entity, fields []model.EntityField, relatio
 		delete(row, "title")
 	}
 	if err := resolveLookupTitles(db, readableFields, relations, []map[string]any{row}, uid, deptID, isSuper); err != nil {
+		return nil, err
+	}
+	if err := resolveRecordAuditLabels(db, []map[string]any{row}); err != nil {
 		return nil, err
 	}
 	return row, nil
@@ -711,6 +756,9 @@ func ListRecords(db *gorm.DB, e *model.Entity, fields []model.EntityField, relat
 		}
 	}
 	if err := resolveLookupTitles(db, readableFields, relations, result.List, uid, deptID, isSuper); err != nil {
+		return result, err
+	}
+	if err := resolveRecordAuditLabels(db, result.List); err != nil {
 		return result, err
 	}
 	return result, nil

@@ -403,6 +403,11 @@ func validateWritablePatch(
 	patch map[string]any,
 	e *model.Entity,
 ) error {
+	for key := range patch {
+		if isDisplaySystemColumn(key) {
+			return ErrNoPermission
+		}
+	}
 	if !policy.Restricts {
 		return nil
 	}

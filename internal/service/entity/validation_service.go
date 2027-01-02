@@ -231,7 +231,7 @@ func ValidateEntityDesign(
 			seen[name] = struct{}{}
 			field, exists := fieldByName[name]
 			// 内置标题列与 layoutAllowedFields 一致，无需自定义字段元数据。
-			if name != "title" && (!exists || field.Status != model.FieldStatusEnabled) {
+			if name != "title" && !isDisplaySystemColumn(name) && (!exists || field.Status != model.FieldStatusEnabled) {
 				issues = append(issues, design.Issue{
 					Rule:       "layout.field_invalid",
 					Severity:   design.SeverityError,

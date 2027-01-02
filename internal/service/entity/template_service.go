@@ -1098,7 +1098,7 @@ func validateEntityTemplateDefinition(
 		}
 		refs := layoutTemplateFieldReferences(layout.SchemaJSON)
 		for _, ref := range refs {
-			if _, exists := fields[ref.field]; !exists {
+			if _, exists := fields[ref.field]; !exists && !isDisplaySystemColumn(ref.field) {
 				issues = append(issues, templateIssue(
 					"layout.field_missing", "layouts",
 					"layouts."+layout.Name+"."+ref.path,
@@ -1135,7 +1135,7 @@ func validateEntityTemplateDefinition(
 	for _, view := range definition.Views {
 		refs := viewTemplateFieldReferences(view.Config)
 		for _, ref := range refs {
-			if _, exists := fields[ref.field]; !exists {
+			if _, exists := fields[ref.field]; !exists && !isDisplaySystemColumn(ref.field) {
 				issues = append(issues, templateIssue(
 					"view.field_missing", "views", fmt.Sprintf("views.%s.%s", view.Name, ref.path),
 					fmt.Sprintf("视图 %s 引用了未选择的字段 %s", view.Name, ref.field),

@@ -301,7 +301,7 @@ func scrubLayoutMetadata(schema map[string]any, visibility FieldVisibility) map[
 func scrubMetadataValue(value any, visibility FieldVisibility) (any, bool) {
 	switch item := value.(type) {
 	case map[string]any:
-		if field, ok := item["field"].(string); ok && field != "" && !visibility.CanRead(field) {
+		if field, ok := item["field"].(string); ok && field != "" && !isDisplaySystemColumn(field) && !visibility.CanRead(field) {
 			return nil, false
 		}
 		for key, child := range item {

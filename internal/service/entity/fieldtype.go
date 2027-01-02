@@ -27,6 +27,19 @@ var systemColumns = []string{
 	"sort_no", "create_uid", "update_uid", "create_time", "update_time",
 }
 
+// displaySystemColumns are record metadata available to authorized readers.
+// They are layout/view references only, not business-field definitions or writable inputs.
+var displaySystemColumns = []string{"id", "create_uid", "create_time", "update_uid", "update_time"}
+
+func isDisplaySystemColumn(name string) bool {
+	for _, column := range displaySystemColumns {
+		if name == column {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	fieldNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]{1,63}$`)
 	apiNameRE   = regexp.MustCompile(`^[a-z][a-z0-9_]{1,63}$`)

@@ -256,7 +256,7 @@ func normalizeLayoutSchema(schema map[string]any, allowed map[string]struct{}) (
 		if field == "" {
 			return nil, fmt.Errorf("%w：第 %d 项缺少 field", ErrLayoutFieldInvalid, index+1)
 		}
-		if _, ok := allowed[field]; !ok {
+		if _, ok := allowed[field]; !ok && !isDisplaySystemColumn(field) {
 			return nil, fmt.Errorf("%w：字段 %s 不存在", ErrLayoutFieldInvalid, field)
 		}
 		if _, duplicate := seen[field]; duplicate {

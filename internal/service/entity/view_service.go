@@ -184,6 +184,7 @@ func normalizeEntityViewConfig(
 	fieldMap := fieldIndex(fields)
 	allFields := make([]string, 0, len(fields)+1)
 	allFields = append(allFields, "title")
+	allFields = append(allFields, displaySystemColumns...)
 	for _, field := range fields {
 		if field.Status == model.FieldStatusEnabled && field.Type != "masterDetail" {
 			allFields = append(allFields, field.Field)
@@ -346,7 +347,7 @@ func viewConfigIssues(
 	issues := make([]string, 0)
 	known := fieldIndex(fields)
 	check := func(field, purpose string) {
-		if field == "" {
+		if field == "" || isDisplaySystemColumn(field) {
 			return
 		}
 		if visibility.Restricts() {
@@ -376,7 +377,7 @@ func viewConfigIssues(
 		}
 	}
 	checkDisplay := func(field string) {
-		if field == "" {
+		if field == "" || isDisplaySystemColumn(field) {
 			return
 		}
 		if field == "title" {
@@ -435,6 +436,9 @@ func readableViewConfig(
 	}
 	known := fieldIndex(fields)
 	isReadable := func(field string) bool {
+		if isDisplaySystemColumn(field) {
+			return true
+		}
 		if field == "title" {
 			return EntityTitleReadable(visibility.policy, e, fields)
 		}
@@ -506,7 +510,10 @@ func viewFieldAccess(
 		return nil, canEditErr
 	}
 	canEdit := canEditErr == nil
-	access := make(map[string]string, len(fields)+1)
+	access := make(map[string]string, len(fields)+1+len(displaySystemColumns))
+	for _, name := range displaySystemColumns {
+		access[name] = FieldAccessRead
+	}
 	readVisibility := NewFieldVisibility(viewPolicy, fields)
 	if EntityTitleReadable(viewPolicy, e, fields) {
 		if canEdit && editPolicy.CanWrite(e.TitleField) {
@@ -1533,6 +1540,9 @@ func ListEntityViewRecords(
 	); err != nil {
 		return result, err
 	}
+	if err := resolveRecordAuditLabels(db, result.List); err != nil {
+		return result, err
+	}
 	return result, nil
 }
 
@@ -1643,8 +1653,8 @@ func entityViewFilterExpression(
 }
 
 func entityViewFilterColumn(name string, fields []model.EntityField) (string, error) {
-	if name == "title" {
-		return "title", nil
+	if name == "title" || isDisplaySystemColumn(name) {
+		return name, nil
 	}
 	for _, field := range fields {
 		if field.Field != name || field.Status != model.FieldStatusEnabled {
